@@ -1,0 +1,21 @@
+# Allow large e-book HTTP uploads (up to 10 GB) for browser-based library cataloging
+LimitRequestBody 0
+
+# Block direct HTTP download of schema, docs, and deployment config files
+<FilesMatch "(?i)(\.(sql|md|yml|yaml|ini|conf|sh|bat|ps1|log|cache|env)|^Dockerfile)$">
+    Require all denied
+</FilesMatch>
+
+<IfModule mod_php7.c>
+    php_value upload_max_filesize 10G
+    php_value post_max_size 11G
+    php_value max_input_time 3600
+    php_value max_execution_time 3600
+</IfModule>
+
+<IfModule mod_php.c>
+    php_value upload_max_filesize 10G
+    php_value post_max_size 11G
+    php_value max_input_time 3600
+    php_value max_execution_time 3600
+</IfModule>
