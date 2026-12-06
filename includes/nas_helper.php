@@ -1,15 +1,21 @@
 <?php
 /**
- * includes/nas_helper.php — Flat NAS Storage & Subject Metadata Synchronization Helper
+ * includes/nas_helper.php — Pure NAS Book Code + Option 1 Lean Metadata Search Cache Helper
  *
- * All .pdf and .epub e-books reside in the unified `NAS_STORAGE_PATH` directory.
- * Subject classification is stored inside each book's embedded metadata and `ebooks.subject`.
+ * Architecture:
+ * - Physical e-books on `NAS_STORAGE_PATH` remain the 100% Single Source of Truth (`5` MySQL tables only).
+ * - `cache/metadata_index.json` is a disposable, self-healing Read-Through / Write-Through local search index
+ *   storing ONLY `subjects` (`code_prefix => name`) and lean 9-field `entries[book_code]`
+ *   (`filename`, `status`, `mtime`, `filesize`, `title`, `author`, `year_published_edition`, `isbn`, `tags`).
+ * - Book Codes (`[CAMPUS]-[SUBJECT_CODE]-[SEQ]`) handle Campus & Subject identification/filtering.
+ * - Non-cached detail fields (`description`, `publisher`, `language`) are read live on demand from the
+ *   single clicked NAS file (`getNasBookByCode()`).
  */
 require_once __DIR__ . '/metadata_helper.php';
 require_once __DIR__ . '/campus_courses.php';
 
 /**
- * Convert a raw filename (e.g. "Fundamentals_of_Nursing_10th_Ed.pdf") into a clean book title.
+ * Convert a raw filename into a clean fallback book title.
  */
 function cleanBookTitleFromFilename(string $filename): string {
     $name = pathinfo($filename, PATHINFO_FILENAME);
@@ -19,7 +25,40 @@ function cleanBookTitleFromFilename(string $filename): string {
 }
 
 /**
- * Count .pdf and .epub files inside an absolute directory path.
+ * Normalized base path to `NAS_STORAGE_PATH` without trailing slash.
+ */
+function getNasBasePath(): string {
+    if (!defined('NAS_STORAGE_PATH')) {
+        return '';
+    }
+    return rtrim(str_replace('\\', '/', trim((string) NAS_STORAGE_PATH)), '/');
+}
+
+/**
+ * Absolute path to the disposable Layer-1 local metadata search cache file.
+ */
+function getNasMetadataCacheFilePath(): string {
+    return str_replace('\\', '/', dirname(__DIR__)) . '/cache/metadata_index.json';
+}
+
+/**
+ * Internal request-scoped cache holder so multiple calls in one request validate NAS timestamps once.
+ */
+function &nasMetadataRequestCacheRef(): ?array {
+    static $reqCache = null;
+    return $reqCache;
+}
+
+/**
+ * Clear in-request memoized cache state after a NAS write/rename/status change.
+ */
+function invalidateNasMetadataCacheMemory(): void {
+    $ref = &nasMetadataRequestCacheRef();
+    $ref = null;
+}
+
+/**
+ * Count active .pdf and .epub files inside an absolute directory path.
  */
 function countEbookFilesInDir(string $absDir): array {
     $counts = ['pdf' => 0, 'epub' => 0, 'total' => 0];
@@ -33,7 +72,7 @@ function countEbookFilesInDir(string $absDir): array {
     }
 
     foreach ($items as $item) {
-        if ($item === '.' || $item === '..') {
+        if ($item === '.' || $item === '..' || $item[0] === '.' || $item === '_archived') {
             continue;
         }
         $fullPath = $absDir . '/' . $item;
@@ -52,30 +91,22 @@ function countEbookFilesInDir(string $absDir): array {
 }
 
 /**
- * Resolve the physical path to an e-book file on disk or network NAS.
- * Prioritizes active `NAS_STORAGE_PATH` directly so stale drive/UNC paths from
- * another machine never trigger slow SMB lookups.
+ * Resolve the physical path to an e-book file on disk or network NAS (active root or `_archived`).
  */
 function resolveEbookPhysicalPath(string $filePath): string {
     $filePath = str_replace('\\', '/', trim($filePath));
+    $base     = getNasBasePath();
 
-    if (defined('NAS_STORAGE_PATH')) {
-        $base     = rtrim(str_replace('\\', '/', NAS_STORAGE_PATH), '/');
+    if ($base !== '') {
         $filename = basename($filePath);
-
         if ($filename !== '' && $filename !== '.' && $filename !== '..') {
             $candidateFlat = $base . '/' . $filename;
             if (is_file($candidateFlat)) {
                 return $candidateFlat;
             }
-        }
-
-        // Preserve any relative subpath if a file currently lives in a subfolder on NAS
-        $parentDir = basename(dirname($filePath));
-        if ($parentDir !== '' && $parentDir !== '.' && $parentDir !== '/' && $parentDir !== basename($base)) {
-            $candidateSub = $base . '/' . $parentDir . '/' . $filename;
-            if (is_file($candidateSub)) {
-                return $candidateSub;
+            $candidateArch = $base . '/_archived/' . $filename;
+            if (is_file($candidateArch)) {
+                return $candidateArch;
             }
         }
 
@@ -104,11 +135,21 @@ function sanitizeSubjectCode(string $code): string {
 }
 
 /**
- * Generate a clean default Subject Code Prefix suggestion from a Subject Name (e.g. "Information Technology" -> "IT", "Nursing" -> "NURS").
+ * Generate a clean default Subject Code Prefix suggestion from a Subject Name.
+ * Recognizes course codes first (e.g. "IT 105 - Database Management" -> "IT105",
+ * "EDUC 101 - The Teaching Profession" -> "EDUC101"), falling back to initials.
  */
 function suggestSubjectCodeFromName(string $subjectName): string {
+    $trimmed = trim(preg_replace('/\s+/', ' ', $subjectName));
+    if ($trimmed === '') {
+        return 'GEN';
+    }
+    if (preg_match('/^([A-Za-z]{2,8})\s*[-–]?\s*(\d{2,4}[A-Za-z]?)\b/u', $trimmed, $m)) {
+        return sanitizeSubjectCode(strtoupper($m[1] . $m[2]));
+    }
+
     $stopWords = ['of', 'and', 'the', 'in', 'for', 'to', 'on', 'with', 'a', 'an'];
-    $words = preg_split('/[^A-Za-z0-9]+/', trim($subjectName), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+    $words = preg_split('/[^A-Za-z0-9]+/', $trimmed, -1, PREG_SPLIT_NO_EMPTY) ?: [];
     $sigWords = [];
     foreach ($words as $w) {
         if (!in_array(strtolower($w), $stopWords, true)) {
@@ -135,87 +176,38 @@ function suggestSubjectCodeFromName(string $subjectName): string {
 }
 
 /**
- * Return all established subjects from `subjects` grouped cleanly by official JHCSC campus order.
+ * Map a Book Code campus prefix (MAIN, PAG, DUM, CMSEC) back to its official JHCSC Campus name.
  */
-function getAllEstablishedSubjects(PDO $pdo): array {
-    $rows = $pdo->query("
-        SELECT subject_id, subject_name, subject_code, campus, created_at
-        FROM subjects
-        ORDER BY FIELD(campus, 'Main Campus', 'Pagadian Campus', 'Dumingag Campus', 'Canuto MS Enerio Campus'),
-                 campus ASC,
-                 subject_name ASC
-    ")->fetchAll();
-    return is_array($rows) ? $rows : [];
+function campusNameFromShortCode(string $shortCode): string {
+    switch (strtoupper(trim($shortCode))) {
+        case 'MAIN':
+            return 'Main Campus';
+        case 'PAG':
+            return 'Pagadian Campus';
+        case 'DUM':
+            return 'Dumingag Campus';
+        case 'CMSEC':
+        case 'CMSE':
+            return 'Canuto MS Enerio Campus';
+        default:
+            return 'Main Campus';
+    }
 }
 
 /**
- * Resolve an existing `subjects` row by (subject_name, campus) or create it for raw NAS auto-discovery imports.
+ * Format a standardized JHCSC e-book code: `[SUBJECT_CODE]-[SEQ]` (e.g. `IT100-0001`).
  */
-function findOrCreateSubjectRecord(PDO $pdo, string $subjectName, string $campus): int {
-    $cleanSubj = mb_substr(trim(preg_replace('/\s+/', ' ', $subjectName)), 0, 100);
-    if ($cleanSubj === '') {
-        $cleanSubj = 'General';
-    }
-    $cleanCamp = normalizeJhcscBookCampus($campus);
-    if ($cleanCamp === '') {
-        $cleanCamp = trim($campus) !== '' ? mb_substr(trim($campus), 0, 100) : 'Main Campus';
-    }
-
-    $find = $pdo->prepare("
-        SELECT subject_id
-        FROM subjects
-        WHERE LOWER(TRIM(subject_name)) = LOWER(?) AND LOWER(TRIM(campus)) = LOWER(?)
-        LIMIT 1
-    ");
-    $find->execute([$cleanSubj, $cleanCamp]);
-    $existingId = (int) ($find->fetchColumn() ?: 0);
-    if ($existingId > 0) {
-        return $existingId;
-    }
-
-    $baseCode = suggestSubjectCodeFromName($cleanSubj);
-    if ($baseCode === '') {
-        $baseCode = 'SUBJ';
-    }
-    $chkCode = $pdo->prepare("
-        SELECT COUNT(*)
-        FROM subjects
-        WHERE LOWER(TRIM(subject_code)) = LOWER(?) AND LOWER(TRIM(campus)) = LOWER(?)
-    ");
-    $candCode = $baseCode;
-    $suffix = 2;
-    while (true) {
-        $chkCode->execute([$candCode, $cleanCamp]);
-        if ((int) $chkCode->fetchColumn() === 0) {
-            break;
-        }
-        $candCode = substr($baseCode, 0, 16) . $suffix;
-        $suffix++;
-    }
-
-    $ins = $pdo->prepare("
-        INSERT INTO subjects (subject_name, subject_code, campus, next_seq)
-        VALUES (?, ?, ?, 1)
-    ");
-    $ins->execute([$cleanSubj, $candCode, $cleanCamp]);
-    return (int) $pdo->lastInsertId();
-}
-
-/**
- * Format a standardized JHCSC e-book code: `[CAMPUS]-[SUBJECT_CODE]-[SEQ]` (e.g. `MAIN-NURS-0001`).
- */
-function formatEbookCode(string $campus, string $subjectCode, int $seq): string {
-    $campShort = getJhcscCampusShortCode($campus);
+function formatEbookCode(string $subjectCode, int $seq): string {
     $cleanSubj = sanitizeSubjectCode($subjectCode);
     if ($cleanSubj === '') {
         $cleanSubj = 'SUBJ';
     }
     $seqNum = max(1, $seq);
-    return $campShort . '-' . $cleanSubj . '-' . str_pad((string) $seqNum, 4, '0', STR_PAD_LEFT);
+    return $cleanSubj . '-' . str_pad((string) $seqNum, 4, '0', STR_PAD_LEFT);
 }
 
 /**
- * Extract the numeric trailing sequence from an existing e-book code (e.g. `MAIN-NURS-0004` -> `4`).
+ * Extract the numeric trailing sequence from an existing e-book code (e.g. `IT100-0004` -> `4`).
  */
 function parseEbookCodeSequence(string $bookCode): int {
     if (preg_match('/-(\d+)$/', trim($bookCode), $m)) {
@@ -225,43 +217,309 @@ function parseEbookCodeSequence(string $bookCode): int {
 }
 
 /**
- * Reserve and advance `subjects.next_seq` atomically to produce the next collision-free book code.
- * Should be called inside a database transaction (`$pdo->inTransaction()`), falling back cleanly if not.
+ * Parse `[SUBJECT_CODE]-[SEQ]` (and legacy `[CAMPUS]-[SUBJECT_CODE]-[SEQ]`) directly from a book code
+ * or filename with zero disk I/O.
  */
-function allocateNextSubjectBookCode(PDO $pdo, int $subjectId): string {
-    $lockSuffix = $pdo->inTransaction() ? ' FOR UPDATE' : '';
-    $stmt = $pdo->prepare("
-        SELECT subject_code, campus, next_seq
-        FROM subjects
-        WHERE subject_id = ?
-        LIMIT 1" . $lockSuffix
-    );
-    $stmt->execute([$subjectId]);
-    $row = $stmt->fetch();
-    if (!$row) {
-        throw new RuntimeException('Selected subject does not exist.');
+function parseBookCodeParts(string $codeOrFilename): array {
+    $stem = trim(pathinfo(basename(str_replace('\\', '/', $codeOrFilename)), PATHINFO_FILENAME));
+
+    // Legacy campus-prefixed code (backward compatibility for pre-existing files like DUM-IT100-0001)
+    if (preg_match('/^(MAIN|PAG|DUM|CMSEC?)-([A-Za-z0-9_-]+)-(\d+)$/i', $stem, $m)) {
+        $campShort = strtoupper($m[1]) === 'CMSE' ? 'CMSEC' : strtoupper($m[1]);
+        $subjCode  = strtoupper($m[2]);
+        $seqNum    = max(1, (int) $m[3]);
+        $seqPad    = strlen($m[3]) >= 4 ? $m[3] : str_pad((string) $seqNum, 4, '0', STR_PAD_LEFT);
+        $normCode  = $campShort . '-' . $subjCode . '-' . $seqPad;
+
+        return [
+            'valid'        => true,
+            'book_code'    => $normCode,
+            'subject_code' => $subjCode,
+            'subject_key'  => $subjCode,
+            'seq'          => $seqNum,
+        ];
     }
 
-    $seq = max(1, (int) ($row['next_seq'] ?? 1));
-    $chk = $pdo->prepare("SELECT COUNT(*) FROM ebooks WHERE book_code = ?");
-    while (true) {
-        $candidate = formatEbookCode((string) $row['campus'], (string) $row['subject_code'], $seq);
-        $chk->execute([$candidate]);
-        if ((int) $chk->fetchColumn() === 0) {
-            break;
-        }
-        $seq++;
+    // Standard subject-only code (e.g. IT100-0001, EDUC101-0003)
+    if (preg_match('/^([A-Za-z0-9_]+)-(\d+)$/i', $stem, $m)) {
+        $subjCode = strtoupper($m[1]);
+        $seqNum   = max(1, (int) $m[2]);
+        $seqPad   = strlen($m[2]) >= 4 ? $m[2] : str_pad((string) $seqNum, 4, '0', STR_PAD_LEFT);
+        $normCode = $subjCode . '-' . $seqPad;
+
+        return [
+            'valid'        => true,
+            'book_code'    => $normCode,
+            'subject_code' => $subjCode,
+            'subject_key'  => $subjCode,
+            'seq'          => $seqNum,
+        ];
     }
 
-    $upd = $pdo->prepare("UPDATE subjects SET next_seq = ? WHERE subject_id = ?");
-    $upd->execute([$seq + 1, $subjectId]);
-
-    return $candidate;
+    $safeStem = strtoupper(preg_replace('/[^A-Za-z0-9_-]/', '', $stem));
+    if ($safeStem === '') {
+        $safeStem = 'UNCODED';
+    }
+    return [
+        'valid'        => false,
+        'book_code'    => substr($safeStem, 0, 50),
+        'subject_code' => 'GEN',
+        'subject_key'  => 'GEN',
+        'seq'          => 0,
+    ];
 }
 
 /**
- * Rename an existing physical NAS e-book file (`NAS_STORAGE_PATH`) to `<newBookCode>.<ext>`.
- * Returns the updated normalized file path (or the current path if the file could not be renamed).
+ * List NAS e-book files using ONLY directory filenames & stat attributes (`mtime` + `filesize`),
+ * without opening any PDF/EPUB contents.
+ */
+function listNasEbookEntries(string $statusFilter = 'all'): array {
+    $base = getNasBasePath();
+    if ($base === '' || !is_dir($base)) {
+        return [];
+    }
+
+    $normFilter = strtolower(trim($statusFilter));
+    $dirsToScan = [];
+    if ($normFilter === 'all' || $normFilter === 'active' || $normFilter === '') {
+        $dirsToScan[] = ['dir' => $base, 'status' => 'active'];
+    }
+    if ($normFilter === 'all' || $normFilter === 'archived') {
+        $archDir = $base . '/_archived';
+        if (is_dir($archDir)) {
+            $dirsToScan[] = ['dir' => $archDir, 'status' => 'archived'];
+        }
+    }
+
+    $entries = [];
+    foreach ($dirsToScan as $scanTarget) {
+        $items = @scandir($scanTarget['dir']);
+        if ($items === false) {
+            continue;
+        }
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..' || $item[0] === '.' || $item === '_archived') {
+                continue;
+            }
+            $ext = strtolower(pathinfo($item, PATHINFO_EXTENSION));
+            if ($ext !== 'pdf' && $ext !== 'epub') {
+                continue;
+            }
+            $fullPath = $scanTarget['dir'] . '/' . $item;
+            if (!is_file($fullPath)) {
+                continue;
+            }
+            $parsed = parseBookCodeParts($item);
+            $entries[$parsed['book_code']] = [
+                'book_code'    => $parsed['book_code'],
+                'valid_code'   => $parsed['valid'],
+                'filename'     => $item,
+                'file_path'    => $fullPath,
+                'ext'          => $ext,
+                'status'       => $scanTarget['status'],
+                'subject_code' => $parsed['subject_code'],
+                'subject_key'  => $parsed['subject_key'],
+                'seq'          => $parsed['seq'],
+                'mtime'        => (int) (@filemtime($fullPath) ?: 0),
+                'filesize'     => (int) (@filesize($fullPath) ?: 0),
+            ];
+        }
+    }
+
+    ksort($entries, SORT_NATURAL | SORT_FLAG_CASE);
+    return array_values($entries);
+}
+
+/**
+ * Locate a single NAS book entry by `book_code` in < 1 ms via direct filename checks.
+ */
+function findNasBookEntryByCode(string $bookCode): ?array {
+    $base = getNasBasePath();
+    $code = strtoupper(preg_replace('/[^A-Za-z0-9_-]/', '', trim($bookCode)));
+    if ($base === '' || $code === '') {
+        return null;
+    }
+
+    $candidates = [
+        ['path' => $base . '/' . $code . '.pdf',            'ext' => 'pdf',  'status' => 'active'],
+        ['path' => $base . '/' . $code . '.epub',           'ext' => 'epub', 'status' => 'active'],
+        ['path' => $base . '/_archived/' . $code . '.pdf',  'ext' => 'pdf',  'status' => 'archived'],
+        ['path' => $base . '/_archived/' . $code . '.epub', 'ext' => 'epub', 'status' => 'archived'],
+    ];
+
+    foreach ($candidates as $cand) {
+        if (is_file($cand['path'])) {
+            $parsed = parseBookCodeParts(basename($cand['path']));
+            return [
+                'book_code'    => $parsed['book_code'],
+                'valid_code'   => $parsed['valid'],
+                'filename'     => basename($cand['path']),
+                'file_path'    => $cand['path'],
+                'ext'          => $cand['ext'],
+                'status'       => $cand['status'],
+                'subject_code' => $parsed['subject_code'],
+                'subject_key'  => $parsed['subject_key'],
+                'seq'          => $parsed['seq'],
+                'mtime'        => (int) (@filemtime($cand['path']) ?: 0),
+                'filesize'     => (int) (@filesize($cand['path']) ?: 0),
+            ];
+        }
+    }
+
+    foreach (listNasEbookEntries('all') as $entry) {
+        if (strcasecmp($entry['book_code'], $code) === 0) {
+            return $entry;
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Derive all established subjects strictly from the synchronized metadata cache (`cache/metadata_index.json`).
+ * Pure-Books-Only NAS: zero `.subjects/` folder, zero book-level Campus splitting.
+ * Each Subject appears once college-wide with its code prefix and live active/total counts.
+ */
+function getAllEstablishedSubjects(?PDO $pdo = null, ?array $preloadedEntries = null): array {
+    $base = getNasBasePath();
+    if ($base === '' || !is_dir($base)) {
+        return [];
+    }
+
+    $sync = getSynchronizedNasMetadataCache();
+    $groups = [];
+
+    foreach ($sync['entries'] as $bookCode => $cEntry) {
+        $parsed   = parseBookCodeParts($bookCode);
+        $subjName = trim(preg_replace('/\s+/', ' ', (string) ($cEntry['subject'] ?? '')));
+        if ($subjName === '') {
+            $subjName = $parsed['valid'] ? $parsed['subject_code'] : 'General';
+        }
+
+        $groupId = mb_strtolower($subjName, 'UTF-8');
+        if (!isset($groups[$groupId])) {
+            $subjCode = $parsed['valid'] ? $parsed['subject_code'] : suggestSubjectCodeFromName($subjName);
+            $groups[$groupId] = [
+                'subject_id'   => $subjCode,
+                'subject_key'  => $subjCode,
+                'subject_name' => $subjName,
+                'subject_code' => $subjCode,
+                'ebook_count'  => 0,
+                'active_count' => 0,
+            ];
+        }
+
+        $groups[$groupId]['ebook_count']++;
+        if (($cEntry['status'] ?? 'active') === 'active') {
+            $groups[$groupId]['active_count']++;
+        }
+    }
+
+    $list = array_values($groups);
+    usort($list, static function (array $a, array $b): int {
+        return strnatcasecmp($a['subject_name'], $b['subject_name']);
+    });
+
+    return $list;
+}
+
+/**
+ * Build a fast map `subject_code => subjectRow` from `getAllEstablishedSubjects()`.
+ */
+function getEstablishedSubjectsMap(): array {
+    $map = [];
+    foreach (getAllEstablishedSubjects() as $s) {
+        $map[$s['subject_key']] = $s;
+    }
+    return $map;
+}
+
+/**
+ * Find a single established subject row by `subject_key` / `subject_code` (e.g. `"IT100"` or legacy `"DUM-IT100"`).
+ */
+function findEstablishedSubjectByKey(string $subjectKey): ?array {
+    $cleanKey = strtoupper(trim($subjectKey));
+    if (preg_match('/^(?:MAIN|PAG|DUM|CMSEC?)-([A-Za-z0-9_-]+)$/i', $cleanKey, $m)) {
+        $cleanKey = strtoupper($m[1]);
+    }
+    $map = getEstablishedSubjectsMap();
+    return $map[$cleanKey] ?? null;
+}
+
+/**
+ * Resolve an existing Subject's code prefix from cached books, OR auto-generate
+ * a clean collision-free code prefix on the spot (e.g. "IT 105 - Database Management" -> "IT105").
+ */
+function resolveSubjectCodeForBook(string $subjectName): array {
+    $cleanSubj = mb_substr(trim(preg_replace('/\s+/', ' ', $subjectName)), 0, 100);
+    if ($cleanSubj === '') {
+        $cleanSubj = 'General';
+    }
+
+    $existing  = getAllEstablishedSubjects();
+    $usedCodes = [];
+    foreach ($existing as $s) {
+        $usedCodes[strtoupper($s['subject_code'])] = true;
+        if (strcasecmp($s['subject_name'], $cleanSubj) === 0) {
+            return [
+                'subject_key'  => $s['subject_code'],
+                'subject_code' => $s['subject_code'],
+                'subject_name' => $s['subject_name'],
+                'is_new'       => false,
+            ];
+        }
+    }
+
+    $baseCode = suggestSubjectCodeFromName($cleanSubj);
+    if ($baseCode === '') {
+        $baseCode = 'SUBJ';
+    }
+    $candCode = $baseCode;
+    $suffix   = 2;
+    while (isset($usedCodes[strtoupper($candCode)])) {
+        $candCode = substr($baseCode, 0, 16) . $suffix;
+        $suffix++;
+    }
+
+    return [
+        'subject_key'  => $candCode,
+        'subject_code' => $candCode,
+        'subject_name' => $cleanSubj,
+        'is_new'       => true,
+    ];
+}
+
+/**
+ * Allocate the next collision-free `[SUBJECT_CODE]-[SEQ]` code directly from NAS filenames.
+ */
+function allocateNextSubjectBookCode(string $subjectCode): string {
+    $cleanCode = strtoupper(trim($subjectCode));
+    if (preg_match('/^(?:MAIN|PAG|DUM|CMSEC?)-([A-Za-z0-9_-]+)$/i', $cleanCode, $m)) {
+        $cleanCode = strtoupper($m[1]);
+    }
+    $cleanCode = sanitizeSubjectCode($cleanCode) ?: 'SUBJ';
+
+    $maxSeq = 0;
+    $existingCodes = [];
+    foreach (listNasEbookEntries('all') as $entry) {
+        $existingCodes[strtoupper($entry['book_code'])] = true;
+        if (strcasecmp($entry['subject_code'], $cleanCode) === 0 && $entry['seq'] > $maxSeq) {
+            $maxSeq = $entry['seq'];
+        }
+    }
+
+    $seq = $maxSeq + 1;
+    while (true) {
+        $candidate = formatEbookCode($cleanCode, $seq);
+        if (!isset($existingCodes[strtoupper($candidate)])) {
+            return $candidate;
+        }
+        $seq++;
+    }
+}
+
+/**
+ * Rename an existing physical NAS e-book file (`NAS_STORAGE_PATH` or `_archived`) to `<newBookCode>.<ext>`.
  */
 function renameNasEbookFileToCode(string $currentAbsPath, string $newBookCode): string {
     $cleanCur = str_replace('\\', '/', trim($currentAbsPath));
@@ -277,7 +535,7 @@ function renameNasEbookFileToCode(string $currentAbsPath, string $newBookCode): 
 
     $dir = rtrim((string) pathinfo($cleanCur, PATHINFO_DIRNAME), '/\\');
     if ($dir === '' || $dir === '.') {
-        $dir = rtrim(str_replace('\\', '/', NAS_STORAGE_PATH), '/');
+        $dir = getNasBasePath();
     }
 
     $target = $dir . '/' . $safeCode . '.' . $ext;
@@ -288,135 +546,571 @@ function renameNasEbookFileToCode(string $currentAbsPath, string $newBookCode): 
         $target = $dir . '/' . $safeCode . '_' . time() . '.' . $ext;
     }
 
-    return @rename($cleanCur, $target) ? $target : $cleanCur;
+    $ok = @rename($cleanCur, $target);
+    if ($ok) {
+        invalidateNasMetadataCacheMemory();
+    }
+    return $ok ? $target : $cleanCur;
 }
 
 /**
- * Scan `NAS_STORAGE_PATH` (flat root and any placed files) for unregistered `.pdf` and `.epub` files
- * and register them into `ebooks`, skipping password-protected/encrypted files cleanly.
+ * Keep `ebook_loans.book_code` and `student_favorites.book_code` synchronized if a book's code changes.
  */
-function autoDiscoverNasBooks(PDO $pdo, int $librarianId = 1): void {
-    if (!defined('NAS_STORAGE_PATH')) {
+function syncBookCodeRenameInDb(PDO $pdo, string $oldBookCode, string $newBookCode): void {
+    $oldC = strtoupper(trim($oldBookCode));
+    $newC = strtoupper(trim($newBookCode));
+    if ($oldC === '' || $newC === '' || $oldC === $newC) {
         return;
     }
-    $base = rtrim(str_replace('\\', '/', NAS_STORAGE_PATH), '/');
-    if (!is_dir($base)) {
-        return;
+
+    $updLoans = $pdo->prepare("UPDATE ebook_loans SET book_code = ? WHERE book_code = ?");
+    $updLoans->execute([$newC, $oldC]);
+
+    $updFavs = $pdo->prepare("UPDATE IGNORE student_favorites SET book_code = ? WHERE book_code = ?");
+    $updFavs->execute([$newC, $oldC]);
+
+    $delDupFavs = $pdo->prepare("DELETE FROM student_favorites WHERE book_code = ?");
+    $delDupFavs->execute([$oldC]);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// OPTION 1: LEAN LOCAL METADATA SEARCH CACHE (`cache/metadata_index.json`)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/**
+ * Load raw JSON structure from `cache/metadata_index.json`.
+ */
+function loadRawNasMetadataCache(): array {
+    $path = getNasMetadataCacheFilePath();
+    if (!is_file($path)) {
+        return [];
+    }
+    $raw = @file_get_contents($path);
+    if ($raw === false || $raw === '') {
+        return [];
+    }
+    $decoded = json_decode($raw, true);
+    if (!is_array($decoded) || (int) ($decoded['schema_version'] ?? 0) !== 3) {
+        return [];
+    }
+    return $decoded;
+}
+
+/**
+ * Atomically persist the lean `cache/metadata_index.json` search index (`tmp` write + `rename`).
+ */
+function saveRawNasMetadataCache(array $entries): bool {
+    $path     = getNasMetadataCacheFilePath();
+    $cacheDir = dirname($path);
+    if (!is_dir($cacheDir)) {
+        @mkdir($cacheDir, 0777, true);
     }
 
-    $libCheck = $pdo->prepare("SELECT librarian_id FROM librarians WHERE librarian_id = ? LIMIT 1");
-    $libCheck->execute([$librarianId]);
-    if (!$libCheck->fetchColumn()) {
-        $librarianId = (int) ($pdo->query("SELECT librarian_id FROM librarians ORDER BY librarian_id ASC LIMIT 1")->fetchColumn() ?: 1);
+    ksort($entries, SORT_NATURAL | SORT_FLAG_CASE);
+
+    $payload = [
+        'schema_version' => 3,
+        'updated_at'     => date('c'),
+        'entries'        => $entries,
+    ];
+
+    $json = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    if ($json === false) {
+        return false;
     }
 
-    $existingByPath     = [];
-    $existingByFilename = [];
-    foreach ($pdo->query("SELECT ebook_id, file_path FROM ebooks")->fetchAll() as $b) {
-        $cleanP = str_replace('\\', '/', trim((string) $b['file_path']));
-        $lowP   = strtolower($cleanP);
-        $lowFn  = strtolower(basename($cleanP));
-        $existingByPath[$lowP] = (int) $b['ebook_id'];
-        $existingByFilename[$lowFn] = [
-            'ebook_id'  => (int) $b['ebook_id'],
-            'file_path' => $cleanP,
-        ];
+    $tmpFile = $path . '.tmp.' . getmypid() . '.' . mt_rand(1000, 9999);
+    if (@file_put_contents($tmpFile, $json, LOCK_EX) === false) {
+        return false;
     }
 
-    $diskFiles = [];
-    try {
-        $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($base, FilesystemIterator::SKIP_DOTS)
+    if (!@rename($tmpFile, $path)) {
+        $copied = @copy($tmpFile, $path);
+        @unlink($tmpFile);
+        return $copied;
+    }
+
+    return true;
+}
+
+/**
+ * Format a single self-contained 10-field cache record for `entries[book_code]` (schema_version 3).
+ * Stores `subject` for single-source search/filtering (no book-level `campus`) and excludes bulky
+ * detail fields (`description`, `publisher`, `language`), which are read live on demand on click.
+ */
+function formatLeanNasCacheRecord(
+    string $filename,
+    string $status,
+    int $mtime,
+    int $filesize,
+    array $meta
+): array {
+    $title = trim((string) ($meta['title'] ?? ''));
+    if ($title === '') {
+        $title = cleanBookTitleFromFilename($filename);
+    }
+
+    $parsed  = parseBookCodeParts($filename);
+    $subject = trim(preg_replace('/\s+/', ' ', (string) ($meta['subject'] ?? '')));
+    if ($subject === '') {
+        $subject = $parsed['valid'] ? $parsed['subject_code'] : 'General';
+    }
+
+    $author = trim((string) ($meta['author'] ?? ''));
+    $yearEd = trim((string) ($meta['year_published_edition'] ?? ''));
+    $isbn   = trim((string) ($meta['isbn'] ?? ''));
+    $tags   = normalizeBookTagsString((string) ($meta['tags'] ?? ''));
+
+    return [
+        'filename'               => $filename,
+        'status'                 => $status,
+        'mtime'                  => $mtime,
+        'filesize'               => $filesize,
+        'title'                  => $title,
+        'subject'                => $subject,
+        'author'                 => $author !== '' ? $author : null,
+        'year_published_edition' => $yearEd !== '' ? $yearEd : null,
+        'isbn'                   => $isbn !== '' ? $isbn : null,
+        'tags'                   => $tags !== '' ? $tags : null,
+    ];
+}
+
+/**
+ * Read-Through Cache Synchronizer:
+ * 1. Scans NAS filenames + `(mtime, filesize)` (`0` PDF/EPUB files opened!).
+ * 2. Reuses cached entries on a fingerprint HIT (`filename`, `mtime`, `filesize`).
+ * 3. Reads `readEbookMetadata()` ONLY on delta files that are new or modified (Read-Through MISS).
+ * 4. Automatically evicts deleted/renamed files and persists `cache/metadata_index.json` if changed.
+ */
+function getSynchronizedNasMetadataCache(bool $forceReload = false): array {
+    $memo = &nasMetadataRequestCacheRef();
+    if (!$forceReload && $memo !== null) {
+        return $memo;
+    }
+
+    $diskList      = listNasEbookEntries('all');
+    $rawCache      = loadRawNasMetadataCache();
+    $cachedEntries = is_array($rawCache['entries'] ?? null) ? $rawCache['entries'] : [];
+
+    $nextEntries = [];
+    $cacheHits   = 0;
+    $cacheMisses = 0;
+    $dirty       = empty($rawCache) || !is_file(getNasMetadataCacheFilePath());
+
+    foreach ($diskList as $dEntry) {
+        $code = $dEntry['book_code'];
+        $prev = $cachedEntries[$code] ?? null;
+
+        if (
+            is_array($prev) &&
+            ($prev['filename'] ?? '') === $dEntry['filename'] &&
+            (int) ($prev['mtime'] ?? -1) === $dEntry['mtime'] &&
+            (int) ($prev['filesize'] ?? -1) === $dEntry['filesize'] &&
+            array_key_exists('title', $prev) &&
+            array_key_exists('subject', $prev)
+        ) {
+            // Fingerprint HIT! Update status in-place if archived/restored without opening PDF
+            if (($prev['status'] ?? '') !== $dEntry['status']) {
+                $prev['status'] = $dEntry['status'];
+                $dirty = true;
+            }
+            $nextEntries[$code] = [
+                'filename'               => (string) $prev['filename'],
+                'status'                 => (string) $prev['status'],
+                'mtime'                  => (int) $prev['mtime'],
+                'filesize'               => (int) $prev['filesize'],
+                'title'                  => (string) $prev['title'],
+                'subject'                => (string) $prev['subject'],
+                'author'                 => $prev['author'] ?? null,
+                'year_published_edition' => $prev['year_published_edition'] ?? null,
+                'isbn'                   => $prev['isbn'] ?? null,
+                'tags'                   => $prev['tags'] ?? null,
+            ];
+            $cacheHits++;
+            continue;
+        }
+
+        // Read-Through MISS: read embedded XMP/OPF metadata ONLY for this 1 new/changed NAS file
+        $meta = readEbookMetadata($dEntry['file_path'], false);
+        $nextEntries[$code] = formatLeanNasCacheRecord(
+            $dEntry['filename'],
+            $dEntry['status'],
+            $dEntry['mtime'],
+            $dEntry['filesize'],
+            $meta
         );
-        foreach ($iterator as $fileInfo) {
-            if (!$fileInfo->isFile()) {
-                continue;
-            }
-            $ext = strtolower($fileInfo->getExtension());
-            if ($ext !== 'pdf' && $ext !== 'epub') {
-                continue;
-            }
-            $diskFiles[] = str_replace('\\', '/', $fileInfo->getPathname());
+        $cacheMisses++;
+        $dirty = true;
+    }
+
+    // Check if any stale entries were evicted (deleted/renamed on NAS)
+    if (!$dirty && count($nextEntries) !== count($cachedEntries)) {
+        $dirty = true;
+    }
+
+    if ($dirty) {
+        saveRawNasMetadataCache($nextEntries);
+    }
+
+    $memo = [
+        'entries'      => $nextEntries,
+        'cache_hits'   => $cacheHits,
+        'cache_misses' => $cacheMisses,
+    ];
+    return $memo;
+}
+
+/**
+ * Write-Through Cache Updater: immediately write/update a single `book_code` in `cache/metadata_index.json`
+ * right after Librarian Upload or Edit modifies the physical NAS file.
+ */
+function upsertNasMetadataCacheEntry(
+    string $bookCode,
+    string $physPath,
+    string $status,
+    array $metaFields,
+    ?string $evictOldBookCode = null
+): void {
+    clearstatcache(true, $physPath);
+    if (!is_file($physPath)) {
+        invalidateNasMetadataCacheMemory();
+        return;
+    }
+
+    $rawCache = loadRawNasMetadataCache();
+    $entries  = is_array($rawCache['entries'] ?? null) ? $rawCache['entries'] : [];
+
+    $normNew = strtoupper(trim($bookCode));
+    if ($evictOldBookCode !== null) {
+        $normOld = strtoupper(trim($evictOldBookCode));
+        if ($normOld !== '' && $normOld !== $normNew) {
+            unset($entries[$normOld]);
         }
-    } catch (Throwable $e) {
+    }
+
+    $entries[$normNew] = formatLeanNasCacheRecord(
+        basename($physPath),
+        $status,
+        (int) (@filemtime($physPath) ?: 0),
+        (int) (@filesize($physPath) ?: 0),
+        $metaFields
+    );
+
+    saveRawNasMetadataCache($entries);
+    invalidateNasMetadataCacheMemory();
+}
+
+/**
+ * Toggle a NAS book between `active` (`NAS_STORAGE_PATH/`) and `archived` (`NAS_STORAGE_PATH/_archived/`),
+ * updating `cache/metadata_index.json` via Write-Through.
+ */
+function toggleNasEbookStatus(string $bookCode, string $newStatus): bool {
+    $entry = findNasBookEntryByCode($bookCode);
+    $base  = getNasBasePath();
+    if (!$entry || $base === '') {
+        return false;
+    }
+
+    $targetStatus = strtolower(trim($newStatus)) === 'archived' ? 'archived' : 'active';
+    if ($entry['status'] === $targetStatus) {
+        return true;
+    }
+
+    if ($targetStatus === 'archived') {
+        $archDir = $base . '/_archived';
+        if (!is_dir($archDir)) {
+            @mkdir($archDir, 0777, true);
+        }
+        $dest = $archDir . '/' . $entry['filename'];
+    } else {
+        $dest = $base . '/' . $entry['filename'];
+    }
+
+    if (!@rename($entry['file_path'], $dest)) {
+        return false;
+    }
+
+    // Write-through status update in cache without re-opening the PDF
+    $rawCache = loadRawNasMetadataCache();
+    if (!empty($rawCache['entries'][$entry['book_code']])) {
+        clearstatcache(true, $dest);
+        $rawCache['entries'][$entry['book_code']]['status']   = $targetStatus;
+        $rawCache['entries'][$entry['book_code']]['mtime']    = (int) (@filemtime($dest) ?: $entry['mtime']);
+        $rawCache['entries'][$entry['book_code']]['filesize'] = (int) (@filesize($dest) ?: $entry['filesize']);
+        saveRawNasMetadataCache($rawCache['entries']);
+    }
+    invalidateNasMetadataCacheMemory();
+
+    return true;
+}
+
+/**
+ * Reconstruct a catalog/card book array from a lean cache record + Book Code segments (0 file I/O).
+ * Non-cached detail fields (`publisher`, `language`, `description`) are null until fetched live on click.
+ */
+function buildBookFromLeanCacheRecord(string $bookCode, array $cEntry, string $nasBase): array {
+    $parsed      = parseBookCodeParts($bookCode);
+    $filename    = (string) ($cEntry['filename'] ?? ($bookCode . '.pdf'));
+    $ext         = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+    $status      = (string) ($cEntry['status'] ?? 'active');
+    $mtime       = (int) ($cEntry['mtime'] ?? 0);
+    $subjectName = trim((string) ($cEntry['subject'] ?? '')) ?: ($parsed['subject_code'] ?: 'General');
+    $filePath    = $nasBase !== ''
+        ? ($nasBase . ($status === 'archived' ? '/_archived/' : '/') . $filename)
+        : $filename;
+
+    return [
+        'ebook_id'               => $parsed['book_code'],
+        'book_code'              => $parsed['book_code'],
+        'subject_id'             => $parsed['subject_code'],
+        'subject_key'            => $parsed['subject_code'],
+        'subject_code'           => $parsed['subject_code'],
+        'subject'                => $subjectName,
+        'title'                  => (string) ($cEntry['title'] ?? cleanBookTitleFromFilename($filename)),
+        'author'                 => $cEntry['author'] ?? null,
+        'publisher'              => null,
+        'year_published_edition' => $cEntry['year_published_edition'] ?? null,
+        'language'               => null,
+        'isbn'                   => $cEntry['isbn'] ?? null,
+        'tags'                   => $cEntry['tags'] ?? null,
+        'description'            => null,
+        'file_path'              => $filePath,
+        'filename'               => $filename,
+        'ext'                    => $ext !== '' ? $ext : 'pdf',
+        'cover_image'            => null,
+        'status'                 => $status,
+        'mtime'                  => $mtime,
+        'filesize'               => (int) ($cEntry['filesize'] ?? 0),
+        'created_at'             => $mtime > 0 ? date('Y-m-d H:i:s', $mtime) : '',
+    ];
+}
+
+/**
+ * Fast `O(1)` lookup of a book's cached summary record by `book_code` (0 PDFs opened on Cache Hit).
+ */
+function getCachedNasBookByCode(string $bookCode): ?array {
+    $norm = strtoupper(preg_replace('/[^A-Za-z0-9_-]/', '', trim($bookCode)));
+    if ($norm === '') {
+        return null;
+    }
+    $sync = getSynchronizedNasMetadataCache();
+    if (!isset($sync['entries'][$norm])) {
+        return null;
+    }
+    return buildBookFromLeanCacheRecord($norm, $sync['entries'][$norm], getNasBasePath());
+}
+
+/**
+ * Read ALL embedded PDF/EPUB Document Properties LIVE from a single NAS file (`description`, `publisher`, `language`, etc.).
+ * Used on-demand when opening View Details, Edit Metadata, or the E-Book Reader (`1` file only, ~25 ms).
+ */
+function hydrateNasBookEntry(array $entry, ?array $subjectsMap = null): array {
+    $meta = readEbookMetadata($entry['file_path'], false);
+
+    $title = trim((string) ($meta['title'] ?? ''));
+    if ($title === '') {
+        $title = cleanBookTitleFromFilename($entry['filename']);
+    }
+
+    // Single-source priority: embedded file metadata FIRST, falling back to book_code only if empty
+    $subjectName = trim(preg_replace('/\s+/', ' ', (string) ($meta['subject'] ?? '')));
+    if ($subjectName === '') {
+        $subjectName = $entry['subject_code'] ?: 'General';
+    }
+
+    $cleanTags = normalizeBookTagsString((string) ($meta['tags'] ?? ''));
+
+    return [
+        'ebook_id'               => $entry['book_code'],
+        'book_code'              => $entry['book_code'],
+        'subject_id'             => $entry['subject_code'],
+        'subject_key'            => $entry['subject_code'],
+        'subject_code'           => $entry['subject_code'],
+        'subject'                => $subjectName,
+        'title'                  => $title,
+        'author'                 => $meta['author'] ?? null,
+        'publisher'              => $meta['publisher'] ?? null,
+        'year_published_edition' => $meta['year_published_edition'] ?? null,
+        'language'               => $meta['language'] ?? null,
+        'isbn'                   => $meta['isbn'] ?? null,
+        'tags'                   => $cleanTags !== '' ? $cleanTags : null,
+        'description'            => $meta['description'] ?? null,
+        'file_path'              => $entry['file_path'],
+        'filename'               => $entry['filename'],
+        'ext'                    => $entry['ext'],
+        'cover_image'            => null,
+        'status'                 => $entry['status'],
+        'mtime'                  => $entry['mtime'],
+        'created_at'             => $entry['mtime'] > 0 ? date('Y-m-d H:i:s', $entry['mtime']) : '',
+    ];
+}
+
+/**
+ * Fetch a single FULL NAS e-book record LIVE from its physical file (`description`, `publisher`, `language` included).
+ */
+function getNasBookByCode(string $bookCode, ?array $subjectsMap = null): ?array {
+    $entry = findNasBookEntryByCode($bookCode);
+    if (!$entry) {
+        return null;
+    }
+    return hydrateNasBookEntry($entry, $subjectsMap);
+}
+
+/**
+ * Single-Source Cached Catalog Query Engine (schema_version 3):
+ * 1. Validates NAS timestamps against `cache/metadata_index.json` (0 PDF opens on Cache Hit).
+ * 2. Filters Status, Format, Subject AND matches the search query `q` (Title, Subject, Author,
+ *    Year/Edition, ISBN, Tags) exclusively from `entries` in `metadata_index.json`.
+ * `book_code` serves only as the unique identifier / filename key.
+ */
+function queryNasCatalog(array $params = []): array {
+    $t0 = microtime(true);
+
+    $statusFilter = strtolower(trim((string) ($params['status'] ?? 'active')));
+    $subjFilter   = trim((string) ($params['subject'] ?? ''));
+    $subjKeyParam = strtoupper(trim((string) ($params['subject_key'] ?? '')));
+    $formatFilter = strtolower(trim((string) ($params['format'] ?? '')));
+    $rawQuery     = trim((string) ($params['q'] ?? ''));
+    $page         = max(1, (int) ($params['page'] ?? 1));
+    $pageSize     = isset($params['page_size']) ? max(0, (int) $params['page_size']) : 12;
+
+    $sync      = getSynchronizedNasMetadataCache();
+    $allCached = $sync['entries'];
+    $nasBase   = getNasBasePath();
+
+    // Count total catalog items in requested status scope
+    $totalCatalog = 0;
+    foreach ($allCached as $ce) {
+        if ($statusFilter === '' || $statusFilter === 'all' || ($ce['status'] ?? '') === $statusFilter) {
+            $totalCatalog++;
+        }
+    }
+
+    // Librarian subject view (`subjects.php?view=IT100`): resolve to its subject name
+    $viewSubj = $subjKeyParam !== '' ? findEstablishedSubjectByKey($subjKeyParam) : null;
+    $normSubjKey = $subjKeyParam;
+    if (preg_match('/^(?:MAIN|PAG|DUM|CMSEC?)-([A-Za-z0-9_-]+)$/i', $normSubjKey, $km)) {
+        $normSubjKey = strtoupper($km[1]);
+    }
+
+    $tokens = $rawQuery !== ''
+        ? (preg_split('/\s+/', mb_strtolower($rawQuery, 'UTF-8'), -1, PREG_SPLIT_NO_EMPTY) ?: [])
+        : [];
+
+    // Single pass over the cache: Status, Format, Subject, and Query search
+    $matchedBooks = [];
+    foreach ($allCached as $bookCode => $cEntry) {
+        $st = (string) ($cEntry['status'] ?? 'active');
+        if ($statusFilter !== '' && $statusFilter !== 'all' && $st !== $statusFilter) {
+            continue;
+        }
+        if ($formatFilter !== '') {
+            $ext = strtolower(pathinfo((string) ($cEntry['filename'] ?? ''), PATHINFO_EXTENSION));
+            if ($ext !== $formatFilter) {
+                continue;
+            }
+        }
+        $entSubject = (string) ($cEntry['subject'] ?? '');
+        if ($subjFilter !== '' && strcasecmp($entSubject, $subjFilter) !== 0) {
+            continue;
+        }
+        if ($normSubjKey !== '') {
+            $viewMatch = $viewSubj !== null
+                && strcasecmp($entSubject, (string) ($viewSubj['subject_name'] ?? '')) === 0;
+            if (!$viewMatch && strcasecmp(parseBookCodeParts($bookCode)['subject_code'], $normSubjKey) !== 0) {
+                continue;
+            }
+        }
+
+        if (!empty($tokens)) {
+            $hay = mb_strtolower(implode(' ', [
+                $bookCode,
+                $cEntry['title'] ?? '',
+                $entSubject,
+                $cEntry['author'] ?? '',
+                $cEntry['year_published_edition'] ?? '',
+                $cEntry['isbn'] ?? '',
+                $cEntry['tags'] ?? '',
+                $cEntry['filename'] ?? '',
+            ]), 'UTF-8');
+
+            $allMatch = true;
+            foreach ($tokens as $tok) {
+                if (mb_strpos($hay, $tok, 0, 'UTF-8') === false) {
+                    $allMatch = false;
+                    break;
+                }
+            }
+            if (!$allMatch) {
+                continue;
+            }
+        }
+
+        $matchedBooks[] = buildBookFromLeanCacheRecord($bookCode, $cEntry, $nasBase);
+    }
+
+    $searchMode = 'metadata_cache';
+    if (!empty($tokens)) {
+        usort($matchedBooks, static function (array $a, array $b): int {
+            return strnatcasecmp($a['title'], $b['title']);
+        });
+    }
+
+    $totalMatched = count($matchedBooks);
+    $totalPages   = $pageSize > 0 ? max(1, (int) ceil($totalMatched / $pageSize)) : 1;
+    $clampedPage  = max(1, min($page, $totalPages));
+    $pageBooks    = $pageSize > 0
+        ? array_slice($matchedBooks, ($clampedPage - 1) * $pageSize, $pageSize)
+        : $matchedBooks;
+
+    $elapsedMs = round((microtime(true) - $t0) * 1000, 1);
+
+    return [
+        'books'         => $pageBooks,
+        'total_matched' => $totalMatched,
+        'total_catalog' => $totalCatalog,
+        'page'          => $clampedPage,
+        'page_size'     => $pageSize,
+        'total_pages'   => $totalPages,
+        'search_mode'   => $searchMode,
+        'files_scanned' => (int) $sync['cache_misses'],
+        'cache_hits'    => (int) $sync['cache_hits'],
+        'elapsed_ms'    => $elapsedMs,
+    ];
+}
+
+/**
+ * Automatically assign a standardized `[CAMPUS]-[SUBJECT_CODE]-[SEQ]` filename to any raw/uncoded
+ * `.pdf` or `.epub` dropped directly into `NAS_STORAGE_PATH`.
+ */
+function autoDiscoverNasBooks(?PDO $pdo = null, int $librarianId = 1): void {
+    $base = getNasBasePath();
+    if ($base === '' || !is_dir($base)) {
         return;
     }
 
-    if (empty($diskFiles)) {
-        return;
-    }
+    $entries = listNasEbookEntries('active');
 
-    $insBook = $pdo->prepare("
-        INSERT INTO ebooks (
-            subject_id, book_code, librarian_id, title, author, publisher,
-            year_published_edition, language, isbn, tags, description,
-            file_path, cover_image, status
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
-    ");
-    $updBookPath      = $pdo->prepare("UPDATE ebooks SET file_path = ? WHERE ebook_id = ?");
     $quarantinedFiles = [];
-
-    foreach ($diskFiles as $fullPath) {
-        $lookup = strtolower($fullPath);
-        $fnKey  = strtolower(basename($fullPath));
-
-        if (isset($existingByPath[$lookup])) {
+    foreach ($entries as $entry) {
+        if (!empty($entry['valid_code'])) {
             continue;
         }
-        if (isset($existingByFilename[$fnKey])) {
-            $existingItem = $existingByFilename[$fnKey];
-            if ($existingItem['file_path'] !== $fullPath) {
-                $updBookPath->execute([$fullPath, $existingItem['ebook_id']]);
-                $existingByFilename[$fnKey]['file_path'] = $fullPath;
-                $existingByPath[$lookup] = $existingItem['ebook_id'];
-            }
-            continue;
-        }
-
+        $fullPath = $entry['file_path'];
         if (isEbookFileLocked($fullPath)) {
-            $quarantinedFiles[] = basename($fullPath);
+            $quarantinedFiles[] = $entry['filename'];
             continue;
         }
 
-        $meta    = readEbookMetadata($fullPath, true, md5($fnKey));
-        $title   = !empty($meta['title']) ? $meta['title'] : cleanBookTitleFromFilename(basename($fullPath));
+        $meta    = readEbookMetadata($fullPath, false);
         $subject = trim((string) ($meta['subject'] ?? ''));
         if ($subject === '') {
             $subject = 'General';
         }
-        $campus = normalizeJhcscBookCampus((string) ($meta['campus'] ?? ''));
-        if ($campus === '') {
-            $rawCampus = trim((string) ($meta['campus'] ?? ''));
-            $campus = $rawCampus !== '' ? mb_substr($rawCampus, 0, 100) : 'Main Campus';
-        }
-        $subjectId = findOrCreateSubjectRecord($pdo, $subject, $campus);
-        $bookCode  = allocateNextSubjectBookCode($pdo, $subjectId);
 
-        $cleanTags = normalizeBookTagsString((string) ($meta['tags'] ?? ''));
-
-        $insBook->execute([
-            $subjectId,
-            $bookCode,
-            $librarianId,
-            mb_substr($title, 0, 255),
-            $meta['author'],
-            $meta['publisher'],
-            $meta['year_published_edition'],
-            $meta['language'],
-            $meta['isbn'],
-            $cleanTags !== '' ? $cleanTags : null,
-            $meta['description'],
-            $fullPath,
-            $meta['cover_image'],
-        ]);
-
-        $newBookId = (int) $pdo->lastInsertId();
-        $existingByPath[$lookup] = $newBookId;
-        $existingByFilename[$fnKey] = [
-            'ebook_id'  => $newBookId,
-            'file_path' => $fullPath,
-        ];
+        $resolved = resolveSubjectCodeForBook($subject);
+        $newCode  = allocateNextSubjectBookCode($resolved['subject_code']);
+        renameNasEbookFileToCode($fullPath, $newCode);
     }
 
     if (
@@ -456,7 +1150,7 @@ function buildEbookMetadataPreviewPayload(string $filePath, string $origFilename
         ];
     }
 
-    $meta   = readEbookMetadata($filePath, false, '', $extOverride, $includeCoverPreview);
+    $meta       = readEbookMetadata($filePath, false, '', $extOverride, $includeCoverPreview);
     $normCampus = normalizeJhcscBookCampus((string) ($meta['campus'] ?? ''));
     $fields = [
         'title'                  => (string) ($meta['title'] ?? ''),
@@ -488,177 +1182,85 @@ function buildEbookMetadataPreviewPayload(string $filePath, string $origFilename
 }
 
 /**
- * Re-scan existing NAS files to extract missing/updated PDF & EPUB metadata and covers into `ebooks`.
+ * Return sorted list of distinct Subject names from established NAS subjects.
  */
-function syncMetadataFromNasFiles(PDO $pdo, int $librarianId = 1, bool $overwriteExisting = false): array {
-    autoDiscoverNasBooks($pdo, $librarianId);
-
-    $books = $pdo->query("
-        SELECT e.*,
-               s.subject_name AS subject,
-               s.campus
-        FROM ebooks e
-        INNER JOIN subjects s ON s.subject_id = e.subject_id
-    ")->fetchAll();
-    $stats = [
-        'scanned'           => 0,
-        'updated'           => 0,
-        'covers_extracted'  => 0,
-        'quarantined'       => 0,
-        'quarantined_files' => [],
-    ];
-
-    $updStmt = $pdo->prepare("
-        UPDATE ebooks
-        SET subject_id = ?, title = ?, author = ?, publisher = ?, year_published_edition = ?,
-            language = ?, isbn = ?, tags = ?, description = ?, cover_image = ?
-        WHERE ebook_id = ?
-    ");
-
-    foreach ($books as $row) {
-        $physPath = resolveEbookPhysicalPath((string) $row['file_path']);
-        if (!is_file($physPath)) {
-            continue;
-        }
-        $stats['scanned']++;
-        $ebookId = (int) $row['ebook_id'];
-
-        if (isEbookFileLocked($physPath)) {
-            $stats['quarantined']++;
-            $stats['quarantined_files'][] = basename($physPath);
-            continue;
-        }
-
-        $needCover = empty($row['cover_image']) || !is_file(__DIR__ . '/../' . $row['cover_image']);
-        $coverKey  = md5(strtolower(basename($physPath)));
-        $meta      = readEbookMetadata($physPath, $needCover, $coverKey);
-
-        $curTitle = (string) ($row['title'] ?? '');
-        $fnTitle  = cleanBookTitleFromFilename(basename($physPath));
-        $newTitle = $curTitle;
-        if (!empty($meta['title']) && ($overwriteExisting || trim($curTitle) === '' || strcasecmp(trim($curTitle), $fnTitle) === 0)) {
-            $newTitle = mb_substr($meta['title'], 0, 255);
-        }
-
-        $curSubject = trim((string) ($row['subject'] ?? ''));
-        $newSubject = $curSubject !== '' ? $curSubject : 'General';
-        if (!empty($meta['subject']) && ($overwriteExisting || $curSubject === '' || strcasecmp($curSubject, 'General') === 0)) {
-            $newSubject = mb_substr(trim((string) $meta['subject']), 0, 255);
-        }
-
-        $curCampus = trim((string) ($row['campus'] ?? ''));
-        $newCampus = $curCampus !== '' ? $curCampus : 'Main Campus';
-        $metaCampus = normalizeJhcscBookCampus((string) ($meta['campus'] ?? ''));
-        if ($metaCampus !== '' && ($overwriteExisting || $curCampus === '')) {
-            $newCampus = $metaCampus;
-        } elseif (!empty($meta['campus']) && ($overwriteExisting || $curCampus === '')) {
-            $newCampus = mb_substr(trim((string) $meta['campus']), 0, 100);
-        }
-
-        $curAuthor = trim((string) ($row['author'] ?? ''));
-        $dedupCur  = dedupeRepeatedBookString($curAuthor);
-        $newAuthor = $dedupCur !== '' ? $dedupCur : null;
-        if (!empty($meta['author'])) {
-            $isExpandedCoAuthor = (
-                $curAuthor !== '' &&
-                strlen($meta['author']) > strlen($curAuthor) &&
-                stripos($meta['author'], $curAuthor) !== false &&
-                (strpos($meta['author'], ',') !== false || strpos($meta['author'], ';') !== false)
-            );
-            if ($overwriteExisting || $curAuthor === '' || $isExpandedCoAuthor) {
-                $newAuthor = $meta['author'];
-            }
-        }
-
-        $mergeField = static function (string $key) use ($row, $meta, $overwriteExisting): ?string {
-            $cur = trim((string) ($row[$key] ?? ''));
-            if (!empty($meta[$key]) && ($overwriteExisting || $cur === '')) {
-                return $meta[$key];
-            }
-            return $cur !== '' ? $cur : null;
-        };
-
-        $newPub   = $mergeField('publisher');
-        $newYr    = $mergeField('year_published_edition');
-        $newLang  = $mergeField('language');
-        $newIsbn  = $mergeField('isbn');
-        $rawTags  = $mergeField('tags');
-        $newTags  = ($rawTags !== null && $rawTags !== '') ? (normalizeBookTagsString($rawTags) ?: null) : null;
-        $newDesc  = $mergeField('description');
-        $newCover = $row['cover_image'] ?: null;
-
-        if ($needCover && !empty($meta['cover_image'])) {
-            $newCover = $meta['cover_image'];
-            $stats['covers_extracted']++;
-        }
-
-        $changed = (
-            $newTitle !== $curTitle ||
-            $newSubject !== ($row['subject'] ?? '') ||
-            $newCampus !== ($row['campus'] ?? '') ||
-            $newAuthor !== ($row['author'] ?? null) ||
-            $newPub !== ($row['publisher'] ?? null) ||
-            $newYr !== ($row['year_published_edition'] ?? null) ||
-            $newLang !== ($row['language'] ?? null) ||
-            $newIsbn !== ($row['isbn'] ?? null) ||
-            $newTags !== ($row['tags'] ?? null) ||
-            $newDesc !== ($row['description'] ?? null) ||
-            $newCover !== ($row['cover_image'] ?: null)
-        );
-
-        if ($changed) {
-            $newSubjectId = ($newSubject !== ($row['subject'] ?? '') || $newCampus !== ($row['campus'] ?? ''))
-                ? findOrCreateSubjectRecord($pdo, $newSubject, $newCampus)
-                : (int) $row['subject_id'];
-            $updStmt->execute([
-                $newSubjectId,
-                $newTitle,
-                $newAuthor,
-                $newPub,
-                $newYr,
-                $newLang,
-                $newIsbn,
-                $newTags,
-                $newDesc,
-                $newCover,
-                $ebookId,
-            ]);
-            $stats['updated']++;
-        }
-    }
-
-    return $stats;
-}
-
-/**
- * Return sorted list of distinct Subject names from the `subjects` registry
- * (optionally restricted to subjects with active cataloged e-books).
- */
-function getDistinctBookSubjects(PDO $pdo, bool $activeBooksOnly = false): array {
+function getDistinctBookSubjects(?PDO $pdo = null, bool $activeBooksOnly = false): array {
+    $seen = [];
     if ($activeBooksOnly) {
-        return $pdo->query("
-            SELECT DISTINCT MIN(TRIM(s.subject_name)) AS subject_name
-            FROM ebooks e
-            INNER JOIN subjects s ON s.subject_id = e.subject_id
-            WHERE e.status = 'active' AND TRIM(s.subject_name) != ''
-            GROUP BY LOWER(TRIM(s.subject_name))
-            ORDER BY subject_name ASC
-        ")->fetchAll(PDO::FETCH_COLUMN);
+        // Single-source: derive active subjects straight from the metadata cache entries
+        foreach (getSynchronizedNasMetadataCache()['entries'] as $cEntry) {
+            if (($cEntry['status'] ?? '') !== 'active') {
+                continue;
+            }
+            $name = trim((string) ($cEntry['subject'] ?? ''));
+            if ($name === '') {
+                continue;
+            }
+            $low = mb_strtolower($name, 'UTF-8');
+            if (!isset($seen[$low])) {
+                $seen[$low] = $name;
+            }
+        }
+        $list = array_values($seen);
+        natcasesort($list);
+        return array_values($list);
     }
-
-    return $pdo->query("
-        SELECT DISTINCT MIN(TRIM(subject_name)) AS subject_name
-        FROM subjects
-        WHERE TRIM(subject_name) != ''
-        GROUP BY LOWER(TRIM(subject_name))
-        ORDER BY subject_name ASC
-    ")->fetchAll(PDO::FETCH_COLUMN);
+    foreach (getAllEstablishedSubjects() as $s) {
+        $name = trim((string) ($s['subject_name'] ?? ''));
+        if ($name === '') {
+            continue;
+        }
+        $low = mb_strtolower($name, 'UTF-8');
+        if (!isset($seen[$low])) {
+            $seen[$low] = $name;
+        }
+    }
+    $list = array_values($seen);
+    natcasesort($list);
+    return array_values($list);
 }
 
 /**
- * Find potential duplicate books already cataloged in `ebooks` by normalized ISBN, Title/Author, or filename.
+ * Return distinct active Subjects + active e-book counts for the Student catalog filter picker.
  */
-function findPotentialDuplicateEbooks(PDO $pdo, string $title, string $author = '', string $isbn = '', string $filename = '', int $excludeEbookId = 0): array {
+function getStudentCatalogSubjectsWithCounts(): array {
+    $grouped = [];
+    // Single-source: count active books per subject straight from the metadata cache entries
+    foreach (getSynchronizedNasMetadataCache()['entries'] as $cEntry) {
+        if (($cEntry['status'] ?? '') !== 'active') {
+            continue;
+        }
+        $name = trim((string) ($cEntry['subject'] ?? ''));
+        if ($name === '') {
+            continue;
+        }
+        $low = mb_strtolower($name, 'UTF-8');
+        if (!isset($grouped[$low])) {
+            $grouped[$low] = [
+                'subject_name' => $name,
+                'book_count'   => 0,
+            ];
+        }
+        $grouped[$low]['book_count']++;
+    }
+
+    $list = array_values($grouped);
+    usort($list, static function (array $a, array $b): int {
+        return strnatcasecmp($a['subject_name'], $b['subject_name']);
+    });
+    return $list;
+}
+
+/**
+ * Find potential duplicate books using the synchronized `metadata_index.json` cache (< 2 ms, 0 PDF opens!).
+ */
+function findPotentialDuplicateEbooks(
+    string $title,
+    string $author = '',
+    string $isbn = '',
+    string $filename = '',
+    string $excludeBookCode = ''
+): array {
     $normText = static function (string $val): string {
         return mb_strtolower(trim(preg_replace('/\s+/', ' ', $val)), 'UTF-8');
     };
@@ -672,27 +1274,23 @@ function findPotentialDuplicateEbooks(PDO $pdo, string $title, string $author = 
     $targetAuthor = $normText($author);
     $targetIsbn   = $normIsbn($isbn);
     $targetFile   = mb_strtolower(trim(basename(str_replace('\\', '/', $filename))), 'UTF-8');
+    $excludeNorm  = strtoupper(trim($excludeBookCode));
 
     if ($targetTitle === '' && $targetIsbn === '' && $targetFile === '') {
         return [];
     }
 
-    $rows = $pdo->query("
-        SELECT e.ebook_id, e.title, s.subject_name AS subject, s.campus, e.author, e.isbn, e.file_path, e.status
-        FROM ebooks e
-        INNER JOIN subjects s ON s.subject_id = e.subject_id
-        ORDER BY e.ebook_id DESC
-    ")->fetchAll();
+    $sync    = getSynchronizedNasMetadataCache();
     $matches = [];
 
-    foreach ($rows as $row) {
-        if ($excludeEbookId > 0 && (int) $row['ebook_id'] === $excludeEbookId) {
+    foreach ($sync['entries'] as $bookCode => $cEntry) {
+        if ($excludeNorm !== '' && strcasecmp($bookCode, $excludeNorm) === 0) {
             continue;
         }
-        $rowTitle  = $normText((string) ($row['title'] ?? ''));
-        $rowAuthor = $normText((string) ($row['author'] ?? ''));
-        $rowIsbn   = $normIsbn((string) ($row['isbn'] ?? ''));
-        $rowFile   = mb_strtolower(trim(basename(str_replace('\\', '/', (string) ($row['file_path'] ?? '')))), 'UTF-8');
+        $rowTitle  = $normText((string) ($cEntry['title'] ?? ''));
+        $rowAuthor = $normText((string) ($cEntry['author'] ?? ''));
+        $rowIsbn   = $normIsbn((string) ($cEntry['isbn'] ?? ''));
+        $rowFile   = mb_strtolower((string) ($cEntry['filename'] ?? ''), 'UTF-8');
 
         $reasons = [];
         if ($targetIsbn !== '' && $rowIsbn !== '' && $targetIsbn === $rowIsbn) {
@@ -711,13 +1309,13 @@ function findPotentialDuplicateEbooks(PDO $pdo, string $title, string $author = 
 
         if (!empty($reasons)) {
             $matches[] = [
-                'ebook_id' => (int) $row['ebook_id'],
-                'title'    => (string) $row['title'],
-                'subject'  => (string) $row['subject'],
-                'author'   => (string) ($row['author'] ?? ''),
-                'isbn'     => (string) ($row['isbn'] ?? ''),
-                'status'   => (string) $row['status'],
-                'reasons'  => implode(', ', $reasons),
+                'book_code' => $bookCode,
+                'title'     => (string) ($cEntry['title'] ?? $bookCode),
+                'subject'   => (string) ($cEntry['subject'] ?? parseBookCodeParts($bookCode)['subject_code']),
+                'author'    => (string) ($cEntry['author'] ?? ''),
+                'isbn'      => (string) ($cEntry['isbn'] ?? ''),
+                'status'    => (string) ($cEntry['status'] ?? 'active'),
+                'reasons'   => implode(', ', $reasons),
             ];
             if (count($matches) >= 5) {
                 break;

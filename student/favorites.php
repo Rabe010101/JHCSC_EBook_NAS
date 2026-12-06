@@ -1,6 +1,6 @@
 <?php
 /**
- * student/favorites.php — Saved Favorites (`student_favorites`)
+ * student/favorites.php — Saved Favorites (`student_favorites` via `book_code`)
  */
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/loan_helper.php';
@@ -14,26 +14,31 @@ if (empty($_SESSION['role']) || $_SESSION['role'] !== 'student') {
 $studentId = (int) ($_SESSION['student_id'] ?? 0);
 expireOverdueLoans($pdo);
 
-// Fetch favorited e-books
+$subjectsMap = getEstablishedSubjectsMap();
+
+// Fetch favorited book_codes for this student
 $stmtFavs = $pdo->prepare("
-    SELECT sf.favorite_id,
-           sf.created_at AS favorited_at,
-           e.*,
-           s.subject_name AS subject,
-           s.campus
-    FROM student_favorites sf
-    INNER JOIN ebooks e ON e.ebook_id = sf.ebook_id
-    INNER JOIN subjects s ON s.subject_id = e.subject_id
-    WHERE sf.student_id = ? AND e.status = 'active'
-    ORDER BY sf.created_at DESC
+    SELECT favorite_id, book_code, created_at AS favorited_at
+    FROM student_favorites
+    WHERE student_id = ?
+    ORDER BY created_at DESC
 ");
 $stmtFavs->execute([$studentId]);
-$favorites = $stmtFavs->fetchAll();
 
-// Fetch active loans map for this student
+$favorites = [];
+foreach ($stmtFavs->fetchAll() as $favRow) {
+    $book = getCachedNasBookByCode((string) $favRow['book_code']);
+    if ($book && ($book['status'] ?? '') === 'active') {
+        $book['favorite_id']  = (int) $favRow['favorite_id'];
+        $book['favorited_at'] = $favRow['favorited_at'];
+        $favorites[] = $book;
+    }
+}
+
+// Fetch active loans map for this student keyed by BOOK_CODE
 $activeLoanMap = [];
 $stmtMyLoans = $pdo->prepare("
-    SELECT el.ebook_id, el.loan_id, el.expires_at, rl.log_id, COALESCE(rl.last_page, 1) AS last_page
+    SELECT el.book_code, el.loan_id, el.expires_at, rl.log_id, COALESCE(rl.last_page, 1) AS last_page
     FROM ebook_loans el
     LEFT JOIN reading_logs rl ON rl.loan_id = el.loan_id
     WHERE el.student_id = ? AND el.status = 'active' AND el.expires_at > NOW()
@@ -41,7 +46,7 @@ $stmtMyLoans = $pdo->prepare("
 $stmtMyLoans->execute([$studentId]);
 foreach ($stmtMyLoans->fetchAll() as $row) {
     $row['has_read'] = !empty($row['log_id']);
-    $activeLoanMap[(int) $row['ebook_id']] = $row;
+    $activeLoanMap[strtoupper((string) $row['book_code'])] = $row;
 }
 
 $activeNav = 'favorites';
@@ -70,11 +75,11 @@ require_once __DIR__ . '/includes/header.php';
         <div class="ebook-grid" id="student-fav-grid">
             <?php foreach ($favorites as $book): ?>
                 <?php
-                $ebookId  = (int) $book['ebook_id'];
+                $codeKey = strtoupper((string) $book['book_code']);
                 renderStudentEbookCard($book, [
-                    'active_loan'          => $activeLoanMap[$ebookId] ?? null,
+                    'active_loan'          => $activeLoanMap[$codeKey] ?? null,
                     'is_fav'               => true,
-                    'card_id'              => 'fav-card-' . $ebookId,
+                    'card_id'              => 'fav-card-' . $codeKey,
                     'include_search_attrs' => true,
                 ]);
                 ?>

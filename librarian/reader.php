@@ -11,22 +11,11 @@ if (empty($_SESSION['role']) || $_SESSION['role'] !== 'librarian') {
     exit;
 }
 
-$ebookId = (int) ($_GET['ebook_id'] ?? 0);
-
-$stmt = $pdo->prepare("
-    SELECT e.*,
-           s.subject_name AS subject,
-           s.campus
-    FROM ebooks e
-    INNER JOIN subjects s ON s.subject_id = e.subject_id
-    WHERE e.ebook_id = ?
-    LIMIT 1
-");
-$stmt->execute([$ebookId]);
-$ebook = $stmt->fetch();
+$bookCode = trim((string) ($_GET['code'] ?? ($_GET['book_code'] ?? ($_GET['ebook_id'] ?? ''))));
+$ebook    = $bookCode !== '' ? getNasBookByCode($bookCode) : null;
 
 if (!$ebook) {
-    setFlashToast('error', 'E-Book record not found.');
+    setFlashToast('error', 'E-Book not found on NAS storage.');
     header('Location: ebooks.php');
     exit;
 }
@@ -273,7 +262,7 @@ $returnUrl = !empty($_SERVER['HTTP_REFERER']) ? $_SERVER['HTTP_REFERER'] : 'eboo
         <script>
             pdfjsLib.GlobalWorkerOptions.workerSrc = '../assets/js/vendor/pdf.worker.min.js';
 
-            const pdfUrl = 'stream.php?ebook_id=<?= (int) $ebookId ?>';
+            const pdfUrl = 'stream.php?code=<?= rawurlencode((string) $ebook['book_code']) ?>';
             let pdfDoc = null;
             let pageNum = 1;
             let basePageWidth = 612;

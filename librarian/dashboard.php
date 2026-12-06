@@ -1,6 +1,6 @@
 <?php
 /**
- * librarian/dashboard.php — Librarian Administration Overview
+ * librarian/dashboard.php — Librarian Administration Overview (Pure NAS + 5 User/Loan Tables)
  */
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/nas_helper.php';
@@ -14,22 +14,33 @@ if (empty($_SESSION['role']) || $_SESSION['role'] !== 'librarian') {
 $librarianId = (int) ($_SESSION['librarian_id'] ?? 1);
 autoDiscoverNasBooks($pdo, $librarianId);
 
-// Fetch live counts from `nas`
-$totalSubjects = (int) $pdo->query("SELECT COUNT(*) FROM subjects")->fetchColumn();
-$totalEbooks   = (int) $pdo->query("SELECT COUNT(*) FROM ebooks WHERE status = 'active'")->fetchColumn();
+$establishedSubjects = getAllEstablishedSubjects();
+$subjectsMap         = [];
+foreach ($establishedSubjects as $s) {
+    $subjectsMap[$s['subject_key']] = $s;
+}
+$activeEntries = listNasEbookEntries('active');
+
+// Live counts from Pure NAS + MySQL user/loan tables
+$totalSubjects = count($establishedSubjects);
+$totalEbooks   = count($activeEntries);
 $activeLoans   = (int) $pdo->query("SELECT COUNT(*) FROM ebook_loans WHERE status = 'active' AND expires_at > NOW()")->fetchColumn();
 $totalStudents = (int) $pdo->query("SELECT COUNT(*) FROM students WHERE status = 'active'")->fetchColumn();
 
-// Fetch 6 most recently added e-books
-$recentEbooks = $pdo->query("
-    SELECT e.*,
-           s.subject_name AS subject,
-           s.campus
-    FROM ebooks e
-    INNER JOIN subjects s ON s.subject_id = e.subject_id
-    ORDER BY e.ebook_id DESC
-    LIMIT 6
-")->fetchAll();
+// Hydrate only the 6 most recently modified/added NAS e-books via the synchronized metadata cache
+usort($activeEntries, static function (array $a, array $b): int {
+    if ($b['mtime'] !== $a['mtime']) {
+        return $b['mtime'] <=> $a['mtime'];
+    }
+    return strnatcasecmp($b['book_code'], $a['book_code']);
+});
+$recentEbooks = [];
+foreach (array_slice($activeEntries, 0, 6) as $entry) {
+    $cachedRow = getCachedNasBookByCode($entry['book_code']);
+    if ($cachedRow) {
+        $recentEbooks[] = $cachedRow;
+    }
+}
 
 $activeNav = 'dashboard';
 $pageTitle = 'Librarian Dashboard — JHCSC E-Books';
@@ -108,7 +119,7 @@ require_once __DIR__ . '/includes/header.php';
             <div>
                 <h2 style="font-size: 1.05rem; font-weight: 700;">Recently Added E-Books</h2>
                 <p style="font-size: 0.82rem; color: var(--text-muted);">
-                    Latest e-books in the library catalog.
+                    Latest e-books read directly from NAS storage.
                 </p>
             </div>
             <a href="ebooks.php" class="btn btn-sm btn-secondary">View All E-Books &rarr;</a>
@@ -116,7 +127,7 @@ require_once __DIR__ . '/includes/header.php';
 
         <?php if (empty($recentEbooks)): ?>
             <div style="padding: 2.25rem 1.5rem; text-align: center; color: var(--text-muted); font-size: 0.9rem;">
-                No e-books in the catalog yet. Head over to <a href="ebooks.php" style="color: var(--primary); font-weight: 600;">E-Books</a> to upload e-books or sync from NAS storage.
+                No e-books in NAS storage yet. Head over to <a href="ebooks.php" style="color: var(--primary); font-weight: 600;">E-Books</a> to upload new e-books.
             </div>
         <?php else: ?>
             <div class="table-wrap">
@@ -124,6 +135,7 @@ require_once __DIR__ . '/includes/header.php';
                     <thead>
                         <tr>
                             <th>Title</th>
+                            <th>Book Code</th>
                             <th>Subject</th>
                             <th>Format</th>
                             <th>Status</th>
@@ -131,13 +143,17 @@ require_once __DIR__ . '/includes/header.php';
                     </thead>
                     <tbody>
                         <?php foreach ($recentEbooks as $book): ?>
-                            <?php $ext = strtoupper(pathinfo($book['file_path'], PATHINFO_EXTENSION)); ?>
-                            <tr data-ebook-id="<?= (int) $book['ebook_id'] ?>" title="Double-click to open in reader">
+                            <?php
+                            $ext      = strtoupper((string) ($book['ext'] ?? pathinfo($book['file_path'], PATHINFO_EXTENSION)));
+                            $bookCode = (string) ($book['book_code'] ?? '');
+                            ?>
+                            <tr data-book-code="<?= htmlspecialchars($bookCode) ?>" title="Double-click to open in reader">
                                 <td style="font-weight: 600;">
-                                    <a href="reader.php?ebook_id=<?= (int) $book['ebook_id'] ?>" class="ebook-title-link">
+                                    <a href="reader.php?code=<?= urlencode($bookCode) ?>" class="ebook-title-link">
                                         <?= htmlspecialchars($book['title']) ?>
                                     </a>
                                 </td>
+                                <td><span class="code-pill"><?= htmlspecialchars($bookCode) ?></span></td>
                                 <td><span class="badge badge-green"><?= htmlspecialchars($book['subject']) ?></span></td>
                                 <td><span class="badge <?= $ext === 'EPUB' ? 'badge-amber' : 'badge-blue' ?>"><?= htmlspecialchars($ext ?: 'FILE') ?></span></td>
                                 <td>

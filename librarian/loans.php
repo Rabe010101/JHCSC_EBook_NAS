@@ -13,6 +13,7 @@
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/loan_helper.php';
 require_once __DIR__ . '/../includes/campus_courses.php';
+require_once __DIR__ . '/../includes/nas_helper.php';
 
 if (empty($_SESSION['role']) || $_SESSION['role'] !== 'librarian') {
     header('Location: ../index.php');
@@ -116,20 +117,49 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
     $loanScopeWhere = $loanDateWhere . $demoWhere;
     $favScopeWhere  = $favDateWhere . $demoWhere;
 
-    // ── A. TOP 4 HEADLINE KPI CARDS ──────────────────────────────────────────
+    // ── A. TOP 4 HEADLINE KPI CARDS (Resolved via Pure NAS book_code) ────────
+    $subjectsMap      = getEstablishedSubjectsMap();
+    $nasEntriesByCode = [];
+    foreach (listNasEbookEntries('all') as $ne) {
+        $nasEntriesByCode[strtoupper($ne['book_code'])] = $ne;
+    }
+    $bookMetaCache = [];
+    $getBookMeta   = static function (string $code) use (&$bookMetaCache): ?array {
+        $norm = strtoupper(trim($code));
+        if ($norm === '') {
+            return null;
+        }
+        if (!array_key_exists($norm, $bookMetaCache)) {
+            $bookMetaCache[$norm] = getCachedNasBookByCode($norm);
+        }
+        return $bookMetaCache[$norm];
+    };
+
     $stmtKpi = $pdo->prepare("
-        SELECT COUNT(el.loan_id) AS total_loans,
-               COALESCE(SUM(CASE WHEN el.status = 'expired' THEN 1 ELSE 0 END), 0) AS expired_loans,
-               COUNT(DISTINCT el.student_id) AS unique_readers,
-               COALESCE(SUM(CASE WHEN LOWER(e.file_path) LIKE '%.epub' THEN 1 ELSE 0 END), 0) AS epub_loans,
-               COALESCE(SUM(CASE WHEN LOWER(e.file_path) NOT LIKE '%.epub' THEN 1 ELSE 0 END), 0) AS pdf_loans
+        SELECT el.loan_id, el.student_id, el.status, el.book_code
         FROM ebook_loans el
         INNER JOIN students s ON s.student_id = el.student_id
-        INNER JOIN ebooks e ON e.ebook_id = el.ebook_id
         WHERE $loanScopeWhere
     ");
     $stmtKpi->execute($demoParams);
-    $kpiRow = $stmtKpi->fetch() ?: [];
+    $totalLoansCount   = 0;
+    $expiredLoansCount = 0;
+    $epubLoansCount    = 0;
+    $pdfLoansCount     = 0;
+    $uniqueReaderSet   = [];
+    foreach ($stmtKpi->fetchAll() as $lRow) {
+        $totalLoansCount++;
+        if (($lRow['status'] ?? '') === 'expired') {
+            $expiredLoansCount++;
+        }
+        $uniqueReaderSet[(int) $lRow['student_id']] = true;
+        $bEntry = $nasEntriesByCode[strtoupper((string) $lRow['book_code'])] ?? null;
+        if ($bEntry && ($bEntry['ext'] ?? '') === 'epub') {
+            $epubLoansCount++;
+        } else {
+            $pdfLoansCount++;
+        }
+    }
 
     $stmtFavKpi = $pdo->prepare("
         SELECT COUNT(sf.favorite_id)
@@ -141,11 +171,11 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
     $savedFavoritesCount = (int) $stmtFavKpi->fetchColumn();
 
     $kpis = [
-        'totalBorrows'    => (int) ($kpiRow['total_loans'] ?? 0),
-        'pdfBorrows'      => (int) ($kpiRow['pdf_loans'] ?? 0),
-        'epubBorrows'     => (int) ($kpiRow['epub_loans'] ?? 0),
-        'expiredLoans'    => (int) ($kpiRow['expired_loans'] ?? 0),
-        'uniqueBorrowers' => (int) ($kpiRow['unique_readers'] ?? 0),
+        'totalBorrows'    => $totalLoansCount,
+        'pdfBorrows'      => $pdfLoansCount,
+        'epubBorrows'     => $epubLoansCount,
+        'expiredLoans'    => $expiredLoansCount,
+        'uniqueBorrowers' => count($uniqueReaderSet),
         'savedFavorites'  => $savedFavoritesCount,
     ];
 
@@ -354,16 +384,8 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
     $genderData   = [$genderMap['Male']['cnt'], $genderMap['Female']['cnt']];
     $genderUnique = [$genderMap['Male']['uniq'], $genderMap['Female']['uniq']];
 
-    // ── DIAGRAM #5: MOST BORROWED SUBJECTS (Strictly ebook_loans) ───────────
-    // Include subjects that have active ebooks or loans so table is comprehensive
-    $allSubjects = $pdo->query("
-        SELECT DISTINCT MIN(TRIM(sub.subject_name)) AS subject_name
-        FROM subjects sub
-        INNER JOIN ebooks e ON e.subject_id = sub.subject_id
-        WHERE e.status = 'active' AND TRIM(sub.subject_name) != ''
-        GROUP BY LOWER(TRIM(sub.subject_name))
-        ORDER BY subject_name ASC
-    ")->fetchAll(PDO::FETCH_COLUMN);
+    // ── DIAGRAM #5: MOST BORROWED SUBJECTS (Resolved via single-source metadata cache) ───
+    $allSubjects = getDistinctBookSubjects($pdo, true);
 
     $subjectLoanMap = [];
     foreach ($allSubjects as $subjName) {
@@ -372,30 +394,45 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
             'name' => $subjName,
             'cnt'  => 0,
             'uniq' => 0,
+            '_set' => [],
         ];
     }
 
     $stmtSubjectBorrows = $pdo->prepare("
-        SELECT COALESCE(NULLIF(TRIM(sub.subject_name), ''), 'General') AS subject_name,
-               COUNT(el.loan_id) AS cnt,
-               COUNT(DISTINCT el.student_id) AS uniq
+        SELECT el.book_code, el.student_id
         FROM ebook_loans el
         INNER JOIN students s ON s.student_id = el.student_id
-        INNER JOIN ebooks e ON e.ebook_id = el.ebook_id
-        INNER JOIN subjects sub ON sub.subject_id = e.subject_id
         WHERE $loanScopeWhere
-        GROUP BY COALESCE(NULLIF(TRIM(sub.subject_name), ''), 'General')
     ");
     $stmtSubjectBorrows->execute($demoParams);
     foreach ($stmtSubjectBorrows->fetchAll() as $r) {
-        $subjName = trim((string) $r['subject_name']);
-        $subjKey  = mb_strtolower($subjName, 'UTF-8');
-        $subjectLoanMap[$subjKey] = [
-            'name' => $subjectLoanMap[$subjKey]['name'] ?? $subjName,
-            'cnt'  => (int) $r['cnt'],
-            'uniq' => (int) $r['uniq'],
-        ];
+        $cachedBook = $getBookMeta((string) $r['book_code']);
+        if ($cachedBook !== null && trim((string) ($cachedBook['subject'] ?? '')) !== '') {
+            $subjName = trim((string) $cachedBook['subject']);
+        } else {
+            $parsed   = parseBookCodeParts((string) $r['book_code']);
+            $subjName = trim((string) ($subjectsMap[$parsed['subject_key']]['subject_name'] ?? $parsed['subject_code'] ?? 'General'));
+        }
+        if ($subjName === '') {
+            $subjName = 'General';
+        }
+        $subjKey = mb_strtolower($subjName, 'UTF-8');
+        if (!isset($subjectLoanMap[$subjKey])) {
+            $subjectLoanMap[$subjKey] = [
+                'name' => $subjName,
+                'cnt'  => 0,
+                'uniq' => 0,
+                '_set' => [],
+            ];
+        }
+        $subjectLoanMap[$subjKey]['cnt']++;
+        $subjectLoanMap[$subjKey]['_set'][(int) $r['student_id']] = true;
     }
+    foreach ($subjectLoanMap as &$sItem) {
+        $sItem['uniq'] = count($sItem['_set']);
+        unset($sItem['_set']);
+    }
+    unset($sItem);
 
     $subjectLoanList = array_values($subjectLoanMap);
     usort($subjectLoanList, function ($a, $b) {
@@ -531,7 +568,7 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
         }
     }
 
-    // ── DIAGRAM #8: MOST FAVORITED SUBJECTS (Strictly student_favorites) ─────
+    // ── DIAGRAM #8: MOST FAVORITED SUBJECTS (Resolved via single-source metadata cache) ──
     $subjectFavMap = [];
     foreach ($allSubjects as $subjName) {
         $subjKey = mb_strtolower(trim((string) $subjName), 'UTF-8');
@@ -539,30 +576,45 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
             'name' => $subjName,
             'cnt'  => 0,
             'uniq' => 0,
+            '_set' => [],
         ];
     }
 
     $stmtSubjectFavs = $pdo->prepare("
-        SELECT COALESCE(NULLIF(TRIM(sub.subject_name), ''), 'General') AS subject_name,
-               COUNT(sf.favorite_id) AS cnt,
-               COUNT(DISTINCT sf.student_id) AS uniq
+        SELECT sf.book_code, sf.student_id
         FROM student_favorites sf
         INNER JOIN students s ON s.student_id = sf.student_id
-        INNER JOIN ebooks e ON e.ebook_id = sf.ebook_id
-        INNER JOIN subjects sub ON sub.subject_id = e.subject_id
         WHERE $favScopeWhere
-        GROUP BY COALESCE(NULLIF(TRIM(sub.subject_name), ''), 'General')
     ");
     $stmtSubjectFavs->execute($demoParams);
     foreach ($stmtSubjectFavs->fetchAll() as $r) {
-        $subjName = trim((string) $r['subject_name']);
-        $subjKey  = mb_strtolower($subjName, 'UTF-8');
-        $subjectFavMap[$subjKey] = [
-            'name' => $subjectFavMap[$subjKey]['name'] ?? $subjName,
-            'cnt'  => (int) $r['cnt'],
-            'uniq' => (int) $r['uniq'],
-        ];
+        $cachedBook = $getBookMeta((string) $r['book_code']);
+        if ($cachedBook !== null && trim((string) ($cachedBook['subject'] ?? '')) !== '') {
+            $subjName = trim((string) $cachedBook['subject']);
+        } else {
+            $parsed   = parseBookCodeParts((string) $r['book_code']);
+            $subjName = trim((string) ($subjectsMap[$parsed['subject_key']]['subject_name'] ?? $parsed['subject_code'] ?? 'General'));
+        }
+        if ($subjName === '') {
+            $subjName = 'General';
+        }
+        $subjKey = mb_strtolower($subjName, 'UTF-8');
+        if (!isset($subjectFavMap[$subjKey])) {
+            $subjectFavMap[$subjKey] = [
+                'name' => $subjName,
+                'cnt'  => 0,
+                'uniq' => 0,
+                '_set' => [],
+            ];
+        }
+        $subjectFavMap[$subjKey]['cnt']++;
+        $subjectFavMap[$subjKey]['_set'][(int) $r['student_id']] = true;
     }
+    foreach ($subjectFavMap as &$fItem) {
+        $fItem['uniq'] = count($fItem['_set']);
+        unset($fItem['_set']);
+    }
+    unset($fItem);
 
     $subjectFavList = array_values($subjectFavMap);
     usort($subjectFavList, function ($a, $b) {
@@ -579,44 +631,56 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
 
     // ── BOTTOM LEADERBOARDS (A: Top Borrowed, B: Most Favorited, C: Top Readers) ──
     $stmtTopBorrowed = $pdo->prepare("
-        SELECT e.ebook_id,
-               e.title,
-               e.author,
-               sub.subject_name AS subject,
-               CASE WHEN LOWER(e.file_path) LIKE '%.epub' THEN 'EPUB' ELSE 'PDF' END AS format_type,
+        SELECT el.book_code,
                COUNT(el.loan_id) AS borrow_count,
                COUNT(DISTINCT el.student_id) AS unique_readers
         FROM ebook_loans el
         INNER JOIN students s ON s.student_id = el.student_id
-        INNER JOIN ebooks e ON e.ebook_id = el.ebook_id
-        INNER JOIN subjects sub ON sub.subject_id = e.subject_id
         WHERE $loanScopeWhere
-        GROUP BY e.ebook_id, e.title, e.author, sub.subject_name, e.file_path
-        ORDER BY borrow_count DESC, e.title ASC
+        GROUP BY el.book_code
+        ORDER BY borrow_count DESC, el.book_code ASC
         LIMIT 10
     ");
     $stmtTopBorrowed->execute($demoParams);
-    $topBorrowed = $stmtTopBorrowed->fetchAll();
+    $topBorrowed = [];
+    foreach ($stmtTopBorrowed->fetchAll() as $tbRow) {
+        $bMeta = $getBookMeta((string) $tbRow['book_code']);
+        $topBorrowed[] = [
+            'book_code'      => (string) $tbRow['book_code'],
+            'title'          => $bMeta['title'] ?? (string) $tbRow['book_code'],
+            'author'         => $bMeta['author'] ?? null,
+            'subject'        => $bMeta['subject'] ?? 'General',
+            'format_type'    => strtoupper((string) ($bMeta['ext'] ?? 'PDF')),
+            'borrow_count'   => (int) $tbRow['borrow_count'],
+            'unique_readers' => (int) $tbRow['unique_readers'],
+        ];
+    }
 
     $stmtTopFavs = $pdo->prepare("
-        SELECT e.ebook_id,
-               e.title,
-               e.author,
-               sub.subject_name AS subject,
-               CASE WHEN LOWER(e.file_path) LIKE '%.epub' THEN 'EPUB' ELSE 'PDF' END AS format_type,
+        SELECT sf.book_code,
                COUNT(sf.favorite_id) AS fav_count,
                COUNT(DISTINCT sf.student_id) AS unique_students
         FROM student_favorites sf
         INNER JOIN students s ON s.student_id = sf.student_id
-        INNER JOIN ebooks e ON e.ebook_id = sf.ebook_id
-        INNER JOIN subjects sub ON sub.subject_id = e.subject_id
         WHERE $favScopeWhere
-        GROUP BY e.ebook_id, e.title, e.author, sub.subject_name, e.file_path
-        ORDER BY fav_count DESC, e.title ASC
+        GROUP BY sf.book_code
+        ORDER BY fav_count DESC, sf.book_code ASC
         LIMIT 10
     ");
     $stmtTopFavs->execute($demoParams);
-    $mostFavorited = $stmtTopFavs->fetchAll();
+    $mostFavorited = [];
+    foreach ($stmtTopFavs->fetchAll() as $tfRow) {
+        $bMeta = $getBookMeta((string) $tfRow['book_code']);
+        $mostFavorited[] = [
+            'book_code'       => (string) $tfRow['book_code'],
+            'title'           => $bMeta['title'] ?? (string) $tfRow['book_code'],
+            'author'          => $bMeta['author'] ?? null,
+            'subject'         => $bMeta['subject'] ?? 'General',
+            'format_type'     => strtoupper((string) ($bMeta['ext'] ?? 'PDF')),
+            'fav_count'       => (int) $tfRow['fav_count'],
+            'unique_students' => (int) $tfRow['unique_students'],
+        ];
+    }
 
     $stmtTopReaders = $pdo->prepare("
         SELECT s.student_id,
@@ -630,13 +694,12 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
                s.year_level,
                COUNT(el.loan_id) AS borrow_count,
                (
-                   SELECT e2.title
+                   SELECT el2.book_code
                    FROM ebook_loans el2
-                   INNER JOIN ebooks e2 ON e2.ebook_id = el2.ebook_id
                    WHERE el2.student_id = s.student_id
                    ORDER BY el2.loan_id DESC
                    LIMIT 1
-               ) AS latest_title
+               ) AS latest_book_code
         FROM ebook_loans el
         INNER JOIN students s ON s.student_id = el.student_id
         WHERE $loanScopeWhere
@@ -647,7 +710,9 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
     $stmtTopReaders->execute($demoParams);
     $topReaders = [];
     foreach ($stmtTopReaders->fetchAll() as $r) {
-        $fullName     = trim($r['first_name'] . ' ' . ($r['middle_name'] ? $r['middle_name'] . ' ' : '') . $r['last_name']);
+        $fullName    = trim($r['first_name'] . ' ' . ($r['middle_name'] ? $r['middle_name'] . ' ' : '') . $r['last_name']);
+        $latestMeta  = !empty($r['latest_book_code']) ? $getBookMeta((string) $r['latest_book_code']) : null;
+        $latestTitle = $latestMeta['title'] ?? ($r['latest_book_code'] ?: '—');
         $topReaders[] = [
             'student_id'   => (int) $r['student_id'],
             'school_id'    => $r['school_id'],
@@ -657,7 +722,7 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
             'course'       => $r['course'],
             'year_level'   => (int) $r['year_level'],
             'borrow_count' => (int) $r['borrow_count'],
-            'latest_title' => $r['latest_title'] ?? '—',
+            'latest_title' => $latestTitle,
         ];
     }
 
@@ -1046,8 +1111,18 @@ if (in_array($exportMode, ['csv', 'diagram_csv', 'loans_csv'], true)) {
         $csvParams[] = $programFilter;
     }
 
+    $csvBookCache = [];
+    $getCsvBook   = static function (string $code) use (&$csvBookCache): ?array {
+        $norm = strtoupper(trim($code));
+        if (!array_key_exists($norm, $csvBookCache)) {
+            $csvBookCache[$norm] = getCachedNasBookByCode($norm);
+        }
+        return $csvBookCache[$norm];
+    };
+
     $stmtCsv = $pdo->prepare("
         SELECT el.loan_id,
+               el.book_code,
                s.school_id,
                s.first_name,
                s.middle_name,
@@ -1056,9 +1131,6 @@ if (in_array($exportMode, ['csv', 'diagram_csv', 'loans_csv'], true)) {
                s.campus,
                s.course,
                s.year_level,
-               e.title AS ebook_title,
-               CASE WHEN LOWER(e.file_path) LIKE '%.epub' THEN 'EPUB' ELSE 'PDF' END AS format_type,
-               sub.subject_name AS subject,
                el.borrowed_at,
                el.expires_at,
                el.status,
@@ -1066,8 +1138,6 @@ if (in_array($exportMode, ['csv', 'diagram_csv', 'loans_csv'], true)) {
                rl.last_read_at
         FROM ebook_loans el
         INNER JOIN students s ON s.student_id = el.student_id
-        INNER JOIN ebooks e ON e.ebook_id = el.ebook_id
-        INNER JOIN subjects sub ON sub.subject_id = e.subject_id
         LEFT JOIN reading_logs rl ON rl.loan_id = el.loan_id
         WHERE $csvWhere
         ORDER BY el.loan_id DESC
@@ -1088,6 +1158,7 @@ if (in_array($exportMode, ['csv', 'diagram_csv', 'loans_csv'], true)) {
         'Campus',
         'Course',
         'Year Level',
+        'Book Code',
         'E-Book Title',
         'Format',
         'Subject',
@@ -1100,6 +1171,7 @@ if (in_array($exportMode, ['csv', 'diagram_csv', 'loans_csv'], true)) {
 
     while ($row = $stmtCsv->fetch()) {
         $fullName = trim($row['first_name'] . ' ' . ($row['middle_name'] ? $row['middle_name'] . ' ' : '') . $row['last_name']);
+        $bMeta    = $getCsvBook((string) $row['book_code']);
         fputcsv($out, [
             $row['loan_id'],
             $row['school_id'],
@@ -1108,9 +1180,10 @@ if (in_array($exportMode, ['csv', 'diagram_csv', 'loans_csv'], true)) {
             $row['campus'],
             $row['course'],
             $row['year_level'],
-            $row['ebook_title'],
-            $row['format_type'],
-            $row['subject'],
+            $row['book_code'],
+            $bMeta['title'] ?? $row['book_code'],
+            strtoupper((string) ($bMeta['ext'] ?? 'PDF')),
+            $bMeta['subject'] ?? 'General',
             $row['borrowed_at'],
             $row['expires_at'],
             ucfirst($row['status']),
@@ -1134,9 +1207,10 @@ $filterCampus = trim($_GET['campus'] ?? '');
 $filterCourse = trim($_GET['course'] ?? '');
 $filterStatus = trim($_GET['status'] ?? '');
 
-$loans = $pdo->query("
+$logBookCache = [];
+$rawLoans = $pdo->query("
     SELECT el.loan_id,
-           el.ebook_id,
+           el.book_code,
            el.borrowed_at,
            el.expires_at,
            el.status,
@@ -1148,20 +1222,28 @@ $loans = $pdo->query("
            s.campus,
            s.course,
            s.year_level,
-           e.title AS ebook_title,
-           e.file_path,
-           sub.subject_name AS subject,
            rl.log_id,
            COALESCE(rl.last_page, 1) AS last_page,
            rl.last_read_at
     FROM ebook_loans el
     INNER JOIN students s ON s.student_id = el.student_id
-    INNER JOIN ebooks e ON e.ebook_id = el.ebook_id
-    INNER JOIN subjects sub ON sub.subject_id = e.subject_id
     LEFT JOIN reading_logs rl ON rl.loan_id = el.loan_id
     ORDER BY el.loan_id DESC
     LIMIT 1000
 ")->fetchAll();
+
+$loans = [];
+foreach ($rawLoans as $rlRow) {
+    $bCode = strtoupper(trim((string) $rlRow['book_code']));
+    if (!array_key_exists($bCode, $logBookCache)) {
+        $logBookCache[$bCode] = getCachedNasBookByCode($bCode);
+    }
+    $bInfo = $logBookCache[$bCode];
+    $rlRow['ebook_title'] = $bInfo['title'] ?? $bCode;
+    $rlRow['file_path']   = $bInfo['file_path'] ?? ($bCode . '.pdf');
+    $rlRow['subject']     = $bInfo['subject'] ?? 'General';
+    $loans[] = $rlRow;
+}
 
 $totalLoansLogCount  = count($loans);
 $activeLoansLogCount = 0;
@@ -1648,7 +1730,7 @@ require_once __DIR__ . '/includes/header.php';
                                 $lnCampus   = $ln['campus'] ?? 'Pagadian Campus';
                                 $ext        = strtoupper(pathinfo($ln['file_path'], PATHINFO_EXTENSION));
                                 $fullName   = trim($ln['first_name'] . ' ' . ($ln['middle_name'] ? $ln['middle_name'] . ' ' : '') . $ln['last_name']);
-                                $searchBlob = $fullName . ' ' . $ln['school_id'] . ' ' . $lnCampus . ' ' . $ln['ebook_title'] . ' ' . $ln['subject'] . ' ' . $ln['course'];
+                                $searchBlob = $fullName . ' ' . $ln['school_id'] . ' ' . $lnCampus . ' ' . $ln['book_code'] . ' ' . $ln['ebook_title'] . ' ' . $ln['subject'] . ' ' . $ln['course'];
                                 ?>
                                 <tr
                                     data-search-item
@@ -1671,12 +1753,13 @@ require_once __DIR__ . '/includes/header.php';
                                     </td>
                                     <td>
                                         <div style="font-weight: 600;">
-                                            <a href="reader.php?ebook_id=<?= (int) $ln['ebook_id'] ?>" class="ebook-title-link" title="Open in Librarian Reader">
+                                            <a href="reader.php?code=<?= urlencode((string) $ln['book_code']) ?>" class="ebook-title-link" title="Open in Librarian Reader">
                                                 <?= htmlspecialchars($ln['ebook_title']) ?>
                                             </a>
                                         </div>
-                                        <div style="font-size: 0.76rem; color: var(--text-muted);">
-                                            <?= htmlspecialchars($ln['subject']) ?> &bull; <?= htmlspecialchars($ext ?: 'PDF') ?>
+                                        <div style="font-size: 0.76rem; color: var(--text-muted); display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; margin-top: 0.12rem;">
+                                            <span class="code-pill" style="font-size: 0.65rem; padding: 0.05rem 0.35rem;"><?= htmlspecialchars((string) $ln['book_code']) ?></span>
+                                            <span><?= htmlspecialchars($ln['subject']) ?> &bull; <?= htmlspecialchars($ext ?: 'PDF') ?></span>
                                         </div>
                                     </td>
                                     <td>
@@ -2286,7 +2369,7 @@ require_once __DIR__ . '/includes/header.php';
                 <tr>
                     <td>${makeRankBadge(i + 1)}</td>
                     <td>
-                        <a href="reader.php?ebook_id=${Number(r.ebook_id)}" class="ebook-title-link" style="font-weight:700;">
+                        <a href="reader.php?code=${encodeURIComponent(r.book_code || '')}" class="ebook-title-link" style="font-weight:700;">
                             ${escapeHtml(r.title)}
                         </a>
                         ${r.author ? `<div style="font-size:0.76rem; color:#64748b;">${escapeHtml(r.author)}</div>` : ''}
@@ -2320,7 +2403,7 @@ require_once __DIR__ . '/includes/header.php';
                 <tr>
                     <td>${makeRankBadge(i + 1)}</td>
                     <td>
-                        <a href="reader.php?ebook_id=${Number(r.ebook_id)}" class="ebook-title-link" style="font-weight:700;">
+                        <a href="reader.php?code=${encodeURIComponent(r.book_code || '')}" class="ebook-title-link" style="font-weight:700;">
                             ${escapeHtml(r.title)}
                         </a>
                         ${r.author ? `<div style="font-size:0.76rem; color:#64748b;">${escapeHtml(r.author)}</div>` : ''}

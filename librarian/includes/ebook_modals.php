@@ -1,7 +1,7 @@
 <?php
 /**
- * librarian/includes/ebook_modals.php — Shared Metadata Helpers & Upload/Edit Modals
- * Used by `librarian/ebooks.php` for cataloging, inspection, and metadata editing.
+ * librarian/includes/ebook_modals.php — Shared Metadata Helpers & Upload/Edit Modals (Pure NAS)
+ * Uses `book_code` + `subject_key` (`[CAMPUS_SHORT]-[SUBJECT_CODE]`) and Option 3 live Page-1 covers.
  */
 
 /**
@@ -72,27 +72,20 @@ function getEbookUploadLimitInfo(): array {
 function buildEbookEditJsonPayload(array $book, ?bool $fileExists = null): string {
     $filePath = (string) ($book['file_path'] ?? '');
     if ($fileExists === null) {
-        $resolved = function_exists('resolveEbookPhysicalPath') ? resolveEbookPhysicalPath($filePath) : '';
+        $resolved   = function_exists('resolveEbookPhysicalPath') ? resolveEbookPhysicalPath($filePath) : '';
         $fileExists = ($resolved !== '' && is_file($resolved));
     }
 
-    $coverRel = ltrim((string) ($book['cover_image'] ?? ''), '/');
-    $coverUrl = ($coverRel !== '' && is_file(dirname(__DIR__, 2) . '/' . $coverRel))
-        ? ('../' . $coverRel)
-        : '';
-
-    $ext = strtoupper(pathinfo($filePath, PATHINFO_EXTENSION));
-    $addedBy = trim((string) ($book['lib_first'] ?? '') . ' ' . (string) ($book['lib_last'] ?? ''));
+    $ext       = strtoupper((string) ($book['ext'] ?? pathinfo($filePath, PATHINFO_EXTENSION)));
     $createdAt = !empty($book['created_at']) ? date('M j, Y', strtotime((string) $book['created_at'])) : '';
+    $bookCode  = (string) ($book['book_code'] ?? '');
 
     $payload = [
-        'ebook_id'               => (int) $book['ebook_id'],
-        'subject_id'             => (int) ($book['subject_id'] ?? 0),
-        'book_code'              => (string) ($book['book_code'] ?? ''),
-        'title'                  => (string) $book['title'],
+        'book_code'              => $bookCode,
+        'subject_id'             => (string) ($book['subject_id'] ?? ($book['subject_key'] ?? '')),
+        'title'                  => (string) ($book['title'] ?? ''),
         'subject'                => (string) ($book['subject'] ?? ''),
         'subject_code'           => (string) ($book['subject_code'] ?? ''),
-        'campus'                 => (string) ($book['campus'] ?? 'Main Campus'),
         'author'                 => (string) ($book['author'] ?? ''),
         'publisher'              => (string) ($book['publisher'] ?? ''),
         'year_published_edition' => (string) ($book['year_published_edition'] ?? ''),
@@ -100,12 +93,10 @@ function buildEbookEditJsonPayload(array $book, ?bool $fileExists = null): strin
         'isbn'                   => (string) ($book['isbn'] ?? ''),
         'tags'                   => (string) ($book['tags'] ?? ''),
         'description'            => (string) ($book['description'] ?? ''),
-        'status'                 => (string) $book['status'],
+        'status'                 => (string) ($book['status'] ?? 'active'),
         'file_path'              => $filePath,
         'format'                 => $ext !== '' ? $ext : 'FILE',
-        'cover_url'              => $coverUrl,
         'file_exists'            => (bool) $fileExists,
-        'added_by'               => $addedBy,
         'created_at'             => $createdAt,
     ];
 
@@ -121,8 +112,9 @@ function buildEbookEditJsonPayload(array $book, ?bool $fileExists = null): strin
  * Render the shared View / Edit / Archive action buttons for an e-book table row.
  */
 function renderLibrarianBookActionButtons(array $book, string $returnUrl, ?bool $fileExists = null): void {
-    $payload = buildEbookEditJsonPayload($book, $fileExists);
+    $payload  = buildEbookEditJsonPayload($book, $fileExists);
     $isActive = ($book['status'] ?? 'active') === 'active';
+    $bookCode = (string) ($book['book_code'] ?? '');
     ?>
     <div class="catalog-action-group">
         <button
@@ -145,7 +137,7 @@ function renderLibrarianBookActionButtons(array $book, string $returnUrl, ?bool 
 
         <form method="POST" action="ebooks.php" style="display: inline;">
             <input type="hidden" name="action" value="toggle_status">
-            <input type="hidden" name="ebook_id" value="<?= (int) $book['ebook_id'] ?>">
+            <input type="hidden" name="book_code" value="<?= htmlspecialchars($bookCode, ENT_QUOTES, 'UTF-8') ?>">
             <input type="hidden" name="new_status" value="<?= $isActive ? 'archived' : 'active' ?>">
             <input type="hidden" name="return_url" value="<?= htmlspecialchars($returnUrl, ENT_QUOTES, 'UTF-8') ?>">
             <button type="submit" class="btn btn-sm <?= $isActive ? 'btn-danger-outline' : 'btn-green' ?>">
@@ -165,7 +157,6 @@ function buildLibrarianBookSearchRaw(array $book): string {
         $book['title'] ?? '',
         $book['subject'] ?? '',
         $book['subject_code'] ?? '',
-        $book['campus'] ?? '',
         $book['author'] ?? '',
         $book['publisher'] ?? '',
         $book['year_published_edition'] ?? '',
@@ -187,8 +178,7 @@ function buildLibrarianBookSearchText(array $book): string {
 }
 
 /**
- * Pre-compute initial paginated row visibility & display count in PHP so the browser
- * never paints all rows and then snaps down to page 1 after JS loads.
+ * Pre-compute initial paginated row visibility & display count in PHP (keyed by `book_code`).
  */
 function prepareInitialBookTableState(
     array $books,
@@ -204,10 +194,10 @@ function prepareInitialBookTableState(
     $normSubject = mb_strtolower(trim($subjectFilter), 'UTF-8');
     $normFormat  = strtolower(trim($format));
     $normCampus  = trim($campusFilter);
-    $rawQ = trim($searchQuery);
-    $tokens = $rawQ !== '' ? (preg_split('/\s+/', mb_strtolower($rawQ, 'UTF-8')) ?: []) : [];
+    $rawQ        = trim($searchQuery);
+    $tokens      = $rawQ !== '' ? (preg_split('/\s+/', mb_strtolower($rawQ, 'UTF-8')) ?: []) : [];
 
-    $matchedIds = [];
+    $matchedCodes = [];
     foreach ($books as $book) {
         if ($normStatus !== '' && $normStatus !== 'all' && strtolower((string) ($book['status'] ?? '')) !== $normStatus) {
             continue;
@@ -219,7 +209,7 @@ function prepareInitialBookTableState(
             continue;
         }
         if ($normFormat !== '') {
-            $ext = strtolower((string) pathinfo((string) ($book['file_path'] ?? ''), PATHINFO_EXTENSION));
+            $ext = strtolower((string) ($book['ext'] ?? pathinfo((string) ($book['file_path'] ?? ''), PATHINFO_EXTENSION)));
             if ($ext !== $normFormat) {
                 continue;
             }
@@ -228,7 +218,7 @@ function prepareInitialBookTableState(
             $hay = mb_strtolower(buildLibrarianBookSearchRaw($book), 'UTF-8');
             $allTokensMatch = true;
             foreach ($tokens as $tok) {
-                if ($tok !== '' && strpos($hay, $tok) === false) {
+                if ($tok !== '' && mb_strpos($hay, $tok, 0, 'UTF-8') === false) {
                     $allTokensMatch = false;
                     break;
                 }
@@ -237,23 +227,23 @@ function prepareInitialBookTableState(
                 continue;
             }
         }
-        $matchedIds[] = (int) $book['ebook_id'];
+        $matchedCodes[] = (string) ($book['book_code'] ?? '');
     }
 
-    $totalMatched = count($matchedIds);
-    $totalPages = $pageSize > 0 ? max(1, (int) ceil($totalMatched / $pageSize)) : 1;
-    $clampedPage = max(1, min($page, $totalPages));
+    $totalMatched = count($matchedCodes);
+    $totalPages   = $pageSize > 0 ? max(1, (int) ceil($totalMatched / $pageSize)) : 1;
+    $clampedPage  = max(1, min($page, $totalPages));
 
     if ($pageSize > 0) {
-        $startIdx = ($clampedPage - 1) * $pageSize;
-        $endIdx = min($startIdx + $pageSize, $totalMatched);
-        $visibleIds = array_flip(array_slice($matchedIds, $startIdx, $pageSize));
-        $countText = $totalMatched > $pageSize
+        $startIdx   = ($clampedPage - 1) * $pageSize;
+        $endIdx     = min($startIdx + $pageSize, $totalMatched);
+        $visibleIds = array_flip(array_slice($matchedCodes, $startIdx, $pageSize));
+        $countText  = $totalMatched > $pageSize
             ? (($startIdx + 1) . '–' . $endIdx . ' of ' . $totalMatched)
             : (string) $totalMatched;
     } else {
-        $visibleIds = array_flip($matchedIds);
-        $countText = (string) $totalMatched;
+        $visibleIds = array_flip($matchedCodes);
+        $countText  = (string) $totalMatched;
     }
 
     $showEmpty = ($totalMatched === 0 && !empty($books));
@@ -279,7 +269,7 @@ function prepareInitialBookTableState(
  * Format compact secondary metadata line under each book's Title of Book/Reference.
  */
 function formatLibrarianBookMetaLine(array $book): string {
-    $parts = [];
+    $parts   = [];
     $parts[] = !empty($book['author']) ? htmlspecialchars($book['author']) : 'Author not specified';
     if (!empty($book['publisher'])) {
         $parts[] = htmlspecialchars($book['publisher']);
@@ -300,52 +290,45 @@ function formatLibrarianBookMetaLine(array $book): string {
  * Render a standardized catalog table row shared across librarian e-book listings.
  */
 function renderLibrarianBookTableRow(array $book, string $toggleReturnUrl, bool $isInitiallyVisible, bool $includeSubjectCol = true): void {
-    $ext = strtoupper(pathinfo((string) ($book['file_path'] ?? ''), PATHINFO_EXTENSION));
-    $resolvedFile = resolveEbookPhysicalPath((string) ($book['file_path'] ?? ''));
-    $fileExists = is_file($resolvedFile);
-    $metaLineHtml = formatLibrarianBookMetaLine($book);
+    $bookCode      = (string) ($book['book_code'] ?? '');
+    $ext           = strtoupper((string) ($book['ext'] ?? pathinfo((string) ($book['file_path'] ?? ''), PATHINFO_EXTENSION)));
+    $resolvedFile  = resolveEbookPhysicalPath((string) ($book['file_path'] ?? ''));
+    $fileExists    = is_file($resolvedFile);
+    $metaLineHtml  = formatLibrarianBookMetaLine($book);
     $metaLinePlain = trim(html_entity_decode(strip_tags($metaLineHtml), ENT_QUOTES, 'UTF-8'));
-    $campusText = (string) ($book['campus'] ?? 'Main Campus');
-    $subjectText = (string) ($book['subject'] ?? '');
-    $coverRel = trim((string) ($book['cover_image'] ?? ''));
-    $hasCover = $coverRel !== '' && is_file(__DIR__ . '/../../' . $coverRel);
+    $subjectText   = (string) ($book['subject'] ?? '');
     ?>
     <tr
         data-search-item
-        data-ebook-id="<?= (int) $book['ebook_id'] ?>"
+        data-book-code="<?= htmlspecialchars($bookCode, ENT_QUOTES, 'UTF-8') ?>"
         <?php if ($includeSubjectCol): ?>
-            data-subject="<?= htmlspecialchars($subjectText) ?>"
+            data-subject="<?= htmlspecialchars($subjectText, ENT_QUOTES, 'UTF-8') ?>"
         <?php endif; ?>
-        data-campus="<?= htmlspecialchars($campusText) ?>"
-        data-format="<?= htmlspecialchars(strtolower($ext)) ?>"
-        data-status="<?= htmlspecialchars((string) ($book['status'] ?? 'active')) ?>"
+        data-format="<?= htmlspecialchars(strtolower($ext), ENT_QUOTES, 'UTF-8') ?>"
+        data-status="<?= htmlspecialchars((string) ($book['status'] ?? 'active'), ENT_QUOTES, 'UTF-8') ?>"
         data-search-text="<?= buildLibrarianBookSearchText($book) ?>"
         <?= $isInitiallyVisible ? '' : 'style="display: none;"' ?>
         title="Double-click to view and read contents"
     >
         <td>
             <div class="ebook-cell-flex">
-                <a href="reader.php?ebook_id=<?= (int) $book['ebook_id'] ?>" style="display: block; flex-shrink: 0;" title="Click to read">
-                    <?php if ($hasCover): ?>
-                        <img
-                            src="../<?= htmlspecialchars($coverRel) ?>"
-                            alt="Cover"
-                            width="40"
-                            height="54"
-                            loading="lazy"
-                            decoding="async"
-                            style="width: 40px; height: 54px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); display: block;"
-                        >
-                    <?php else: ?>
-                        <div style="width: 40px; height: 54px; border-radius: 6px; background: var(--primary-light); color: var(--primary); display: flex; align-items: center; justify-content: center; font-size: 0.7rem; font-weight: 700;">
-                            <?= htmlspecialchars($ext ?: 'BOOK') ?>
-                        </div>
-                    <?php endif; ?>
+                <a href="reader.php?code=<?= urlencode($bookCode) ?>" style="display: block; flex-shrink: 0; position: relative;" title="Click to read">
+                    <img
+                        data-live-cover-code="<?= htmlspecialchars($bookCode, ENT_QUOTES, 'UTF-8') ?>"
+                        data-live-cover-ext="<?= htmlspecialchars(strtolower($ext ?: 'pdf'), ENT_QUOTES, 'UTF-8') ?>"
+                        alt="Cover"
+                        width="40"
+                        height="54"
+                        style="display: none; width: 40px; height: 54px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border);"
+                    >
+                    <div data-cover-placeholder style="width: 40px; height: 54px; border-radius: 6px; background: var(--primary-light); color: var(--primary); display: flex; align-items: center; justify-content: center; font-size: 0.7rem; font-weight: 700;">
+                        <?= htmlspecialchars($ext ?: 'BOOK') ?>
+                    </div>
                 </a>
 
                 <div class="ebook-cell-body">
                     <div class="ebook-title-clamp">
-                        <a href="reader.php?ebook_id=<?= (int) $book['ebook_id'] ?>" class="ebook-title-link" title="<?= htmlspecialchars((string) ($book['title'] ?? '')) ?>">
+                        <a href="reader.php?code=<?= urlencode($bookCode) ?>" class="ebook-title-link" title="<?= htmlspecialchars((string) ($book['title'] ?? '')) ?>">
                             <?= htmlspecialchars((string) ($book['title'] ?? '')) ?>
                         </a>
                     </div>
@@ -356,7 +339,7 @@ function renderLibrarianBookTableRow(array $book, string $toggleReturnUrl, bool 
             </div>
         </td>
         <td>
-            <span class="code-pill" title="<?= htmlspecialchars((string) ($book['book_code'] ?? '')) ?>"><?= htmlspecialchars((string) ($book['book_code'] ?? '')) ?></span>
+            <span class="code-pill" title="<?= htmlspecialchars($bookCode) ?>"><?= htmlspecialchars($bookCode) ?></span>
         </td>
         <?php if ($includeSubjectCol): ?>
             <td>
@@ -365,9 +348,6 @@ function renderLibrarianBookTableRow(array $book, string $toggleReturnUrl, bool 
                 </span>
             </td>
         <?php endif; ?>
-        <td>
-            <span class="badge badge-blue catalog-campus-pill" title="<?= htmlspecialchars($campusText) ?>"><?= htmlspecialchars($campusText) ?></span>
-        </td>
         <td>
             <div class="catalog-format-group">
                 <span class="badge <?= $ext === 'EPUB' ? 'badge-amber' : 'badge-blue' ?>">
@@ -395,88 +375,7 @@ function renderLibrarianBookTableRow(array $book, string $toggleReturnUrl, bool 
 }
 
 /**
- * Render a portrait-style Cover Image picker (plus optional Page-1 / EPUB auto-cover toggle).
- */
-function renderCoverPortraitControl(string $prefix, bool $includeAutoCoverCheckbox = false, string $labelText = 'Cover Image'): void {
-    ?>
-    <div class="form-group">
-        <label><?= htmlspecialchars($labelText) ?> <span class="opt">(Optional — JPG/PNG/WEBP)</span></label>
-        <?php if ($includeAutoCoverCheckbox): ?>
-            <input type="hidden" id="<?= $prefix ?>rendered_cover_data" name="rendered_cover_data" value="">
-        <?php endif; ?>
-        <div class="cover-picker-row">
-            <button
-                type="button"
-                class="cover-portrait-box"
-                id="<?= $prefix ?>cover_portrait"
-                onclick="document.getElementById('<?= $prefix ?>cover').click()"
-                title="Click to select a cover image"
-                aria-label="Choose cover image"
-            >
-                <img id="<?= $prefix ?>cover_preview_img" src="" alt="Cover Preview" style="display: none;">
-                <div class="cover-portrait-placeholder" id="<?= $prefix ?>cover_placeholder">
-                    <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
-                        <circle cx="8.5" cy="8.5" r="1.5"></circle>
-                        <polyline points="21 15 16 10 5 21"></polyline>
-                    </svg>
-                    <span>Upload Cover</span>
-                </div>
-            </button>
-
-            <div class="cover-picker-meta">
-                <div class="cover-picker-actions">
-                    <button
-                        type="button"
-                        class="btn btn-sm btn-secondary"
-                        onclick="document.getElementById('<?= $prefix ?>cover').click()"
-                    >
-                        Choose Image
-                    </button>
-                    <button
-                        type="button"
-                        class="btn btn-sm btn-danger-outline"
-                        id="<?= $prefix ?>cover_clear_btn"
-                        onclick="clearCoverSelection('<?= $prefix ?>')"
-                        style="display: none;"
-                    >
-                        Clear
-                    </button>
-                </div>
-                <div class="cover-picker-hint" id="<?= $prefix ?>cover_hint">
-                    Select a custom JPG, PNG, or WEBP cover<?= $includeAutoCoverCheckbox ? ', or auto-render from the uploaded book.' : '.' ?>
-                </div>
-            </div>
-        </div>
-
-        <input
-            type="file"
-            id="<?= $prefix ?>cover"
-            name="cover_image"
-            accept=".jpg,.jpeg,.png,.webp"
-            class="sr-only-file"
-            onchange="handleCustomCoverSelect(this, '<?= $prefix ?>')"
-        >
-
-        <?php if ($includeAutoCoverCheckbox): ?>
-            <label class="cover-checkbox-label" for="<?= $prefix ?>auto_cover">
-                <input
-                    type="checkbox"
-                    id="<?= $prefix ?>auto_cover"
-                    name="auto_cover"
-                    value="1"
-                    checked
-                    onchange="handleAutoCoverToggle('<?= $prefix ?>')"
-                >
-                <span>Render page 1 as the cover thumbnail</span>
-            </label>
-        <?php endif; ?>
-    </div>
-    <?php
-}
-
-/**
- * Render grouped Subject `<optgroup>/<option>` list (`Subject Name — Campus`) from `subjects`.
+ * Render grouped Subject `<optgroup>/<option>` list (`Subject Name — Campus`) from established NAS subjects.
  */
 function renderSubjectSelectOptions(array $establishedSubjects): void {
     $grouped = [];
@@ -491,8 +390,9 @@ function renderSubjectSelectOptions(array $establishedSubjects): void {
     foreach ($grouped as $campusLabel => $items): ?>
         <optgroup label="<?= htmlspecialchars($campusLabel) ?>">
             <?php foreach ($items as $s): ?>
+                <?php $subjKey = (string) ($s['subject_id'] ?? ($s['subject_key'] ?? '')); ?>
                 <option
-                    value="<?= (int) $s['subject_id'] ?>"
+                    value="<?= htmlspecialchars($subjKey, ENT_QUOTES, 'UTF-8') ?>"
                     data-subject-name="<?= htmlspecialchars((string) $s['subject_name']) ?>"
                     data-subject-code="<?= htmlspecialchars((string) ($s['subject_code'] ?? '')) ?>"
                     data-campus="<?= htmlspecialchars((string) $s['campus']) ?>"
@@ -505,14 +405,461 @@ function renderSubjectSelectOptions(array $establishedSubjects): void {
 }
 
 /**
- * Render the Upload New E-Book Modal for unified NAS storage (optionally fixed to an established Subject row).
+ * Emit shared `window.JHCSC_EXISTING_SUBJECTS` and the Custom Subject Picker controller
+ * (matches the Course selection dropdown design from `register.php`, plus inline "+ Create new subject").
+ */
+function renderSubjectDatalistAndJs(array $establishedSubjects): void {
+    static $pickerJsEmitted = false;
+    if ($pickerJsEmitted) {
+        return;
+    }
+    $pickerJsEmitted = true;
+
+    $jsRows = [];
+    foreach ($establishedSubjects as $s) {
+        $name = trim((string) ($s['subject_name'] ?? ''));
+        if ($name === '') {
+            continue;
+        }
+        $jsRows[] = [
+            'subject_name' => $name,
+            'subject_code' => (string) ($s['subject_code'] ?? ''),
+            'subject_key'  => (string) ($s['subject_key'] ?? ''),
+        ];
+    }
+    ?>
+    <script>
+        window.JHCSC_EXISTING_SUBJECTS = <?= json_encode($jsRows, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?>;
+
+        window.JHCSCSubjectPicker = (function () {
+            function computeAutoCode(subjectName) {
+                const trimmed = String(subjectName || '').trim().replace(/\s+/g, ' ');
+                if (!trimmed) return 'GEN';
+                let baseCode = '';
+                const courseMatch = trimmed.match(/^([A-Za-z]{2,8})\s*[-–]?\s*(\d{2,4}[A-Za-z]?)\b/);
+                if (courseMatch) {
+                    baseCode = (courseMatch[1] + courseMatch[2]).toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 20);
+                } else {
+                    const stopWords = ['of', 'and', 'the', 'in', 'for', 'to', 'on', 'with', 'a', 'an'];
+                    const words = trimmed.split(/[^A-Za-z0-9]+/).filter(Boolean);
+                    let sigWords = words.filter(function (w) { return stopWords.indexOf(w.toLowerCase()) === -1; }).map(function (w) { return w.toUpperCase(); });
+                    if (sigWords.length === 0) sigWords = words.map(function (w) { return w.toUpperCase(); });
+                    if (sigWords.length === 0) baseCode = 'GEN';
+                    else if (sigWords.length === 1) baseCode = sigWords[0].slice(0, 4);
+                    else {
+                        let initials = sigWords.map(function (sw) { return sw.charAt(0); }).join('');
+                        baseCode = (initials.length < 2 ? sigWords[0].slice(0, 4) : initials).slice(0, 12);
+                    }
+                }
+                const list = Array.isArray(window.JHCSC_EXISTING_SUBJECTS) ? window.JHCSC_EXISTING_SUBJECTS : [];
+                const used = {};
+                list.forEach(function (s) { used[String(s.subject_code || '').toUpperCase()] = true; });
+                let finalCode = baseCode || 'SUBJ';
+                let suffix = 2;
+                while (used[finalCode.toUpperCase()]) {
+                    finalCode = baseCode.slice(0, 16) + suffix;
+                    suffix++;
+                }
+                return finalCode;
+            }
+
+            function closeAll(exceptRoot) {
+                document.querySelectorAll('.jhcsc-subject-picker.open').forEach(function (el) {
+                    if (el !== exceptRoot) el.classList.remove('open');
+                });
+            }
+
+            function renderOptions(prefix, query) {
+                const listEl  = document.getElementById(prefix + 'subject_picker_list');
+                const inputEl = document.getElementById(prefix + 'subject');
+                if (!listEl) return;
+
+                const qClean   = String(query || '').trim().replace(/\s+/g, ' ');
+                const qLow     = qClean.toLowerCase();
+                const curVal   = inputEl ? inputEl.value.trim() : '';
+                const curLow   = curVal.toLowerCase();
+                const subjects = Array.isArray(window.JHCSC_EXISTING_SUBJECTS) ? window.JHCSC_EXISTING_SUBJECTS : [];
+
+                listEl.innerHTML = '';
+
+                let matchedCount = 0;
+
+                subjects.forEach(function (s) {
+                    const sName = String(s.subject_name || '').trim();
+                    const sCode = String(s.subject_code || '').trim();
+                    if (qLow !== '' && sName.toLowerCase().indexOf(qLow) === -1 && sCode.toLowerCase().indexOf(qLow) === -1) {
+                        return;
+                    }
+                    matchedCount++;
+                    const isSelected = (curLow !== '' && sName.toLowerCase() === curLow);
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'custom-select-option' + (isSelected ? ' is-selected' : '');
+
+                    const main = document.createElement('span');
+                    main.className = 'custom-select-opt-main';
+                    main.textContent = sName;
+                    btn.appendChild(main);
+
+                    if (isSelected) {
+                        btn.insertAdjacentHTML('beforeend', '<svg class="custom-select-opt-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>');
+                    }
+
+                    btn.addEventListener('click', function () {
+                        selectValue(prefix, sName, true);
+                    });
+                    listEl.appendChild(btn);
+                });
+
+                if (matchedCount === 0) {
+                    const empty = document.createElement('div');
+                    empty.style.cssText = 'padding: 0.9rem 0.75rem; text-align: center; font-size: 0.82rem; color: var(--text-muted);';
+                    empty.textContent = qClean !== ''
+                        ? 'No matching subjects found. Type a new subject in the field above.'
+                        : 'No existing subjects yet. Type a new subject in the field above.';
+                    listEl.appendChild(empty);
+                }
+            }
+
+            function syncUI(prefix) {
+                const inputEl = document.getElementById(prefix + 'subject');
+                const hintEl  = document.getElementById(prefix + 'subject_match_hint');
+                if (!inputEl || !hintEl) return;
+
+                const val = inputEl.value.trim().replace(/\s+/g, ' ');
+                if (val === '') {
+                    hintEl.style.display = 'none';
+                    hintEl.textContent = '';
+                    return;
+                }
+
+                const list = Array.isArray(window.JHCSC_EXISTING_SUBJECTS) ? window.JHCSC_EXISTING_SUBJECTS : [];
+                const exists = list.some(function (s) {
+                    return String(s.subject_name || '').trim().toLowerCase() === val.toLowerCase();
+                });
+                if (exists) {
+                    hintEl.style.display = 'none';
+                    hintEl.textContent = '';
+                } else {
+                    hintEl.textContent = 'New subject — auto code: ' + computeAutoCode(val) + ' (can be edited later in Subjects)';
+                    hintEl.style.display = 'block';
+                }
+            }
+
+            function selectValue(prefix, value, isManual) {
+                const inputEl = document.getElementById(prefix + 'subject');
+                const rootEl  = document.getElementById(prefix + 'subject_picker');
+                if (inputEl) {
+                    inputEl.value = String(value || '').trim().replace(/\s+/g, ' ');
+                    if (isManual) inputEl.dataset.autofilled = '0';
+                }
+                syncUI(prefix);
+                if (rootEl) rootEl.classList.remove('open');
+            }
+
+            function toggle(prefix) {
+                const rootEl   = document.getElementById(prefix + 'subject_picker');
+                const searchEl = document.getElementById(prefix + 'subject_picker_search');
+                if (!rootEl) return;
+                const willOpen = !rootEl.classList.contains('open');
+                closeAll(rootEl);
+                if (willOpen) {
+                    rootEl.classList.add('open');
+                    if (searchEl) searchEl.value = '';
+                    renderOptions(prefix, '');
+                    setTimeout(function () { if (searchEl) searchEl.focus(); }, 25);
+                } else {
+                    rootEl.classList.remove('open');
+                }
+            }
+
+            function handleSearchKeydown(prefix, event) {
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    closeAll(null);
+                    return;
+                }
+                if (event.key === 'Enter') {
+                    event.preventDefault();
+                    const listEl = document.getElementById(prefix + 'subject_picker_list');
+                    const firstBtn = listEl ? listEl.querySelector('button.custom-select-option') : null;
+                    if (firstBtn) firstBtn.click();
+                }
+            }
+
+            document.addEventListener('click', function (e) {
+                if (!e.target.closest('.jhcsc-subject-picker')) {
+                    closeAll(null);
+                }
+            });
+
+            return {
+                toggle: toggle,
+                renderOptions: renderOptions,
+                selectValue: selectValue,
+                syncUI: syncUI,
+                handleSearchKeydown: handleSearchKeydown,
+                closeAll: closeAll
+            };
+        })();
+
+        window.JHCSCTagInput = (function () {
+            function parseTagList(rawStr) {
+                const seen = {};
+                const out = [];
+                String(rawStr || '').split(/[,;\n]+/).forEach(function (part) {
+                    const clean = part.trim().replace(/\s+/g, ' ');
+                    if (!clean) return;
+                    const key = clean.toLowerCase();
+                    if (!seen[key]) {
+                        seen[key] = true;
+                        out.push(clean);
+                    }
+                });
+                return out;
+            }
+
+            function render(prefix) {
+                const hiddenEl = document.getElementById(prefix + 'tags');
+                const pillsEl  = document.getElementById(prefix + 'tags_pills');
+                if (!hiddenEl || !pillsEl) return;
+
+                const tags = parseTagList(hiddenEl.value);
+                hiddenEl.value = tags.join(', ');
+                pillsEl.innerHTML = '';
+
+                tags.forEach(function (tag) {
+                    const chip = document.createElement('span');
+                    chip.className = 'tag-pill-chip';
+
+                    const text = document.createElement('span');
+                    text.textContent = tag;
+                    chip.appendChild(text);
+
+                    const rm = document.createElement('button');
+                    rm.type = 'button';
+                    rm.className = 'tag-pill-remove';
+                    rm.setAttribute('aria-label', 'Remove ' + tag);
+                    rm.textContent = '×';
+                    rm.addEventListener('click', function () {
+                        removeTag(prefix, tag);
+                    });
+                    chip.appendChild(rm);
+                    pillsEl.appendChild(chip);
+                });
+            }
+
+            function addRaw(prefix, rawText, isManual) {
+                const hiddenEl = document.getElementById(prefix + 'tags');
+                if (!hiddenEl) return;
+                const incoming = parseTagList(rawText);
+                if (incoming.length === 0) return;
+
+                const current = parseTagList(hiddenEl.value);
+                const seen = {};
+                current.forEach(function (t) { seen[t.toLowerCase()] = true; });
+                incoming.forEach(function (t) {
+                    const k = t.toLowerCase();
+                    if (!seen[k]) {
+                        seen[k] = true;
+                        current.push(t);
+                    }
+                });
+                hiddenEl.value = current.join(', ');
+                if (isManual) hiddenEl.dataset.autofilled = '0';
+                render(prefix);
+            }
+
+            function removeTag(prefix, tagToRemove) {
+                const hiddenEl = document.getElementById(prefix + 'tags');
+                if (!hiddenEl) return;
+                const target = String(tagToRemove || '').toLowerCase();
+                const next = parseTagList(hiddenEl.value).filter(function (t) {
+                    return t.toLowerCase() !== target;
+                });
+                hiddenEl.value = next.join(', ');
+                hiddenEl.dataset.autofilled = '0';
+                render(prefix);
+            }
+
+            function setFromString(prefix, rawStr) {
+                const hiddenEl = document.getElementById(prefix + 'tags');
+                const textEl   = document.getElementById(prefix + 'tags_input');
+                if (hiddenEl) hiddenEl.value = String(rawStr || '');
+                if (textEl) textEl.value = '';
+                render(prefix);
+            }
+
+            function commitPending(prefix) {
+                const textEl = document.getElementById(prefix + 'tags_input');
+                if (!textEl) return;
+                const val = textEl.value.trim();
+                if (val !== '') {
+                    addRaw(prefix, val, true);
+                    textEl.value = '';
+                }
+            }
+
+            function handleKeydown(prefix, event) {
+                const textEl = event.target;
+                if (event.key === 'Enter' || event.key === ',') {
+                    event.preventDefault();
+                    const val = textEl.value.trim();
+                    if (val !== '') {
+                        addRaw(prefix, val, true);
+                        textEl.value = '';
+                    }
+                }
+            }
+
+            function handleInput(prefix, inputEl) {
+                if (inputEl.value.indexOf(',') !== -1) {
+                    addRaw(prefix, inputEl.value, true);
+                    inputEl.value = '';
+                }
+            }
+
+            return {
+                render: render,
+                setFromString: setFromString,
+                commitPending: commitPending,
+                handleKeydown: handleKeydown,
+                handleInput: handleInput
+            };
+        })();
+    </script>
+    <style>
+        .tag-pills-list {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.35rem;
+            margin-top: 0.45rem;
+        }
+        .tag-pills-list:empty {
+            display: none;
+        }
+        .tag-pill-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.32rem;
+            padding: 0.2rem 0.42rem 0.2rem 0.62rem;
+            border-radius: 999px;
+            background: #ECFDF5;
+            border: 1px solid #A7F3D0;
+            color: #065F46;
+            font-size: 0.78rem;
+            font-weight: 600;
+            line-height: 1.25;
+            max-width: 100%;
+        }
+        .tag-pill-remove {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 16px;
+            height: 16px;
+            border: none;
+            border-radius: 50%;
+            background: rgba(6, 95, 70, 0.12);
+            color: #065F46;
+            font-size: 0.82rem;
+            line-height: 1;
+            padding: 0;
+            cursor: pointer;
+            transition: background-color 0.12s ease, color 0.12s ease;
+        }
+        .tag-pill-remove:hover {
+            background: #065F46;
+            color: #FFFFFF;
+        }
+    </style>
+    <?php
+}
+
+/**
+ * Render Discord-style Tag Pill Input (press Enter after typing a tag to add a removable pill below).
+ */
+function renderTagPillInput(string $prefix): void {
+    ?>
+    <input type="hidden" id="<?= $prefix ?>tags" name="tags" value="">
+    <input
+        type="text"
+        id="<?= $prefix ?>tags_input"
+        maxlength="100"
+        placeholder="Type a tag and press Enter..."
+        autocomplete="off"
+        onkeydown="window.JHCSCTagInput.handleKeydown('<?= $prefix ?>', event)"
+        oninput="window.JHCSCTagInput.handleInput('<?= $prefix ?>', this)"
+    >
+    <div class="tag-pills-list" id="<?= $prefix ?>tags_pills"></div>
+    <?php
+}
+
+/**
+ * Render the custom Course-style Subject Picker:
+ * - Top text input lets the librarian type a brand-new subject directly.
+ * - Right chevron button opens the clean searchable dropdown of existing subjects.
+ */
+function renderSubjectComboPicker(string $prefix): void {
+    ?>
+    <div class="custom-select is-inline-mode jhcsc-subject-picker" id="<?= $prefix ?>subject_picker">
+        <div style="position: relative; display: flex; align-items: center;">
+            <input
+                type="text"
+                id="<?= $prefix ?>subject"
+                name="subject"
+                maxlength="100"
+                required
+                autocomplete="off"
+                placeholder="Type a new subject or select from list..."
+                style="padding-right: 2.6rem;"
+                oninput="this.dataset.autofilled='0'; window.JHCSCSubjectPicker.syncUI('<?= $prefix ?>');"
+                onfocus="window.JHCSCSubjectPicker.closeAll(null);"
+            >
+            <button
+                type="button"
+                id="<?= $prefix ?>subject_picker_trigger"
+                onclick="window.JHCSCSubjectPicker.toggle('<?= $prefix ?>')"
+                title="Browse existing subjects"
+                aria-label="Browse existing subjects"
+                aria-haspopup="listbox"
+                style="position: absolute; right: 0; top: 0; bottom: 0; width: 2.5rem; display: flex; align-items: center; justify-content: center; background: transparent; border: none; border-left: 1px solid var(--border); border-radius: 0 9px 9px 0; cursor: pointer; color: #64748B;"
+            >
+                <svg class="custom-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+            </button>
+        </div>
+        <div class="custom-select-dropdown" role="listbox">
+            <div class="custom-select-search-wrap">
+                <input
+                    type="text"
+                    class="custom-select-search"
+                    id="<?= $prefix ?>subject_picker_search"
+                    placeholder="Search existing subjects..."
+                    autocomplete="off"
+                    oninput="window.JHCSCSubjectPicker.renderOptions('<?= $prefix ?>', this.value)"
+                    onkeydown="window.JHCSCSubjectPicker.handleSearchKeydown('<?= $prefix ?>', event)"
+                >
+            </div>
+            <div class="custom-select-list" id="<?= $prefix ?>subject_picker_list"></div>
+        </div>
+    </div>
+    <div id="<?= $prefix ?>subject_match_hint" style="display: none; margin-top: 0.35rem; font-size: 0.76rem; color: #065F46; background: #ECFDF5; border: 1px solid #A7F3D0; padding: 0.35rem 0.6rem; border-radius: 6px;"></div>
+    <?php
+}
+
+/**
+ * Render the Upload New E-Book Modal for Pure NAS storage (Option 3 live Page-1 preview, zero cover file storage).
  */
 function renderUploadEbookModal(string $modalId = 'uploadModal', array $establishedSubjects = [], ?array $fixedSubject = null): void {
     static $uploadInspectJsEmitted = false;
-    $prefix = $fixedSubject !== null ? 'subj_up_' : 'up_';
+    renderSubjectDatalistAndJs($establishedSubjects);
+    $prefix     = $fixedSubject !== null ? 'subj_up_' : 'up_';
     $fixedLabel = $fixedSubject !== null
-        ? ((string) ($fixedSubject['subject_name'] ?? '') . ' — ' . (string) ($fixedSubject['campus'] ?? 'Main Campus'))
+        ? (string) ($fixedSubject['subject_name'] ?? '')
         : '';
+    $fixedKey   = $fixedSubject !== null ? (string) ($fixedSubject['subject_id'] ?? ($fixedSubject['subject_key'] ?? '')) : '';
     ?>
     <div class="modal-backdrop" id="<?= htmlspecialchars($modalId) ?>">
         <div class="modal-card modal-ebook">
@@ -531,10 +878,6 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                 <input type="hidden" id="<?= $prefix ?>confirm_duplicate" name="confirm_duplicate" value="0">
 
                 <div class="modal-ebook-body">
-                    <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 1rem; line-height: 1.45;">
-                        Selecting an unlocked file auto-reads existing tags. Any metadata you enter below is saved to the catalog database and written directly into the uploaded <code>.pdf</code> or <code>.epub</code> file.
-                    </p>
-
                     <div class="form-group">
                         <label for="<?= $prefix ?>ebook_file" style="display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;">
                             <span>E-Book File (<code>.pdf</code> or <code>.epub</code>)</span>
@@ -555,14 +898,14 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                     </div>
 
                     <div class="form-group">
-                        <label for="<?= $prefix ?>title">Title of Book/Reference <span class="opt">(Auto-filled from file or filename)</span></label>
-                        <input type="text" id="<?= $prefix ?>title" name="title" placeholder="e.g. Diversifying the Teaching Profession" oninput="this.dataset.autofilled='0'; scheduleDuplicateCheck('<?= $prefix ?>')">
+                        <label for="<?= $prefix ?>title">Title of Book/Reference</label>
+                        <input type="text" id="<?= $prefix ?>title" name="title" placeholder="e.g. Discrete Mathematics: An Open Introduction" oninput="this.dataset.autofilled='0'">
                     </div>
 
                     <?php if ($fixedSubject !== null): ?>
-                        <input type="hidden" name="subject_id" value="<?= (int) $fixedSubject['subject_id'] ?>">
+                        <input type="hidden" name="subject" value="<?= htmlspecialchars((string) ($fixedSubject['subject_name'] ?? ''), ENT_QUOTES, 'UTF-8') ?>">
                         <div class="form-group">
-                            <label>Subject &amp; Campus</label>
+                            <label>Subject</label>
                             <input
                                 type="text"
                                 value="<?= htmlspecialchars($fixedLabel) ?>"
@@ -572,70 +915,73 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                         </div>
                     <?php else: ?>
                         <div class="form-group">
-                            <label for="<?= $prefix ?>subject_id">Subject <span class="opt">(Required — includes Campus)</span></label>
-                            <select
-                                id="<?= $prefix ?>subject_id"
-                                name="subject_id"
-                                required
-                                onchange="this.dataset.autofilled='0'; const mh = document.getElementById('<?= $prefix ?>subject_match_hint'); if (mh && this.value) mh.style.display='none';"
-                            >
-                                <option value="">-- Select Subject --</option>
-                                <?php renderSubjectSelectOptions($establishedSubjects); ?>
-                            </select>
-                            <?php if (empty($establishedSubjects)): ?>
-                                <div style="font-size: 0.76rem; color: var(--danger); margin-top: 0.35rem;">
-                                    No subjects added yet. Go to <a href="subjects.php" style="color: var(--primary); font-weight: 600;">Subjects</a> to add one before uploading books.
-                                </div>
-                            <?php endif; ?>
-                            <div id="<?= $prefix ?>subject_match_hint" style="display: none; margin-top: 0.35rem; font-size: 0.76rem; color: #92400E; background: #FFFBEB; border: 1px solid #FDE68A; padding: 0.35rem 0.55rem; border-radius: 6px;"></div>
+                            <label for="<?= $prefix ?>subject">Subject</label>
+                            <?php renderSubjectComboPicker($prefix); ?>
                         </div>
                     <?php endif; ?>
 
                     <div class="form-row">
                         <div class="form-group">
-                            <label for="<?= $prefix ?>author">Author <span class="opt">(Optional)</span></label>
-                            <input type="text" id="<?= $prefix ?>author" name="author" placeholder="e.g. Keane, Elaine" oninput="this.dataset.autofilled='0'; scheduleDuplicateCheck('<?= $prefix ?>')">
+                            <label for="<?= $prefix ?>author">Author</label>
+                            <input type="text" id="<?= $prefix ?>author" name="author" placeholder="e.g. Oscar Levin" oninput="this.dataset.autofilled='0'">
                         </div>
 
                         <div class="form-group">
-                            <label for="<?= $prefix ?>publisher">Place of Publication / Publisher <span class="opt">(Optional)</span></label>
+                            <label for="<?= $prefix ?>publisher">Place of Publication / Publisher</label>
                             <input type="text" id="<?= $prefix ?>publisher" name="publisher" placeholder="e.g. Routledge" oninput="this.dataset.autofilled='0'">
                         </div>
                     </div>
 
                     <div class="form-row">
                         <div class="form-group">
-                            <label for="<?= $prefix ?>year_ed">Year Published / Edition <span class="opt">(Optional)</span></label>
-                            <input type="text" id="<?= $prefix ?>year_ed" name="year_published_edition" maxlength="100" placeholder="e.g. 2015 or 2015/3E" oninput="this.dataset.autofilled='0'">
+                            <label for="<?= $prefix ?>year_ed">Year Published / Edition</label>
+                            <input type="text" id="<?= $prefix ?>year_ed" name="year_published_edition" maxlength="100" placeholder="e.g. 2024 or 2024 / 4th ed." oninput="this.dataset.autofilled='0'">
                         </div>
 
                         <div class="form-group">
-                            <label for="<?= $prefix ?>language">Language <span class="opt">(Optional)</span></label>
+                            <label for="<?= $prefix ?>language">Language</label>
                             <input type="text" id="<?= $prefix ?>language" name="language" maxlength="50" placeholder="e.g. English" oninput="this.dataset.autofilled='0'">
                         </div>
                     </div>
 
-                    <div class="form-row">
+                    <div class="form-row" style="align-items: start;">
                         <div class="form-group">
-                            <label for="<?= $prefix ?>isbn">ISBN <span class="opt">(Optional)</span></label>
-                            <input type="text" id="<?= $prefix ?>isbn" name="isbn" maxlength="50" placeholder="e.g. 9780446581523" oninput="this.dataset.autofilled='0'; scheduleDuplicateCheck('<?= $prefix ?>')">
+                            <label for="<?= $prefix ?>isbn">ISBN</label>
+                            <input type="text" id="<?= $prefix ?>isbn" name="isbn" maxlength="50" placeholder="e.g. 9780446581523" oninput="this.dataset.autofilled='0'">
                         </div>
 
                         <div class="form-group">
-                            <label for="<?= $prefix ?>tags">Tags <span class="opt">(Optional — comma separated)</span></label>
-                            <input type="text" id="<?= $prefix ?>tags" name="tags" maxlength="500" placeholder="e.g. sets, coding, logic" oninput="this.dataset.autofilled='0'">
+                            <label for="<?= $prefix ?>tags_input">Tags</label>
+                            <?php renderTagPillInput($prefix); ?>
                         </div>
                     </div>
 
                     <div class="form-group">
-                        <label for="<?= $prefix ?>desc">Description <span class="opt">(Optional)</span></label>
+                        <label for="<?= $prefix ?>desc">Description</label>
                         <textarea id="<?= $prefix ?>desc" name="description" rows="3" placeholder="Brief summary or course reference..." oninput="this.dataset.autofilled='0'"></textarea>
                     </div>
 
-                    <?php renderCoverPortraitControl($prefix, true, 'Cover Image'); ?>
+                    <!-- Cover Preview -->
+                    <div class="form-group">
+                        <label>Cover Preview</label>
+                        <div class="cover-picker-row">
+                            <div class="cover-portrait-box" id="<?= $prefix ?>cover_portrait" style="cursor: default;">
+                                <img id="<?= $prefix ?>cover_preview_img" src="" alt="Cover Preview" style="display: none;">
+                                <div class="cover-portrait-placeholder" id="<?= $prefix ?>cover_placeholder">
+                                    <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+                                        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+                                    </svg>
+                                    <span>Page 1</span>
+                                </div>
+                            </div>
+                            <div class="cover-picker-meta">
+                                <div class="cover-picker-hint" id="<?= $prefix ?>cover_hint"></div>
+                            </div>
+                        </div>
+                    </div>
 
                     <div id="<?= $prefix ?>dup_warning" class="dup-warning-box" style="display: none;"></div>
-
                     <div id="<?= $prefix ?>submit_status" class="upload-submit-status" style="display: none;"></div>
                 </div>
 
@@ -652,9 +998,7 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
         $uploadLimitConfig = getEbookUploadLimitInfo();
         ?>
     <style>
-        @keyframes ebookUploadSpin {
-            to { transform: rotate(360deg); }
-        }
+        @keyframes ebookUploadSpin { to { transform: rotate(360deg); } }
         @keyframes ebookIndeterminateSlide {
             0%   { transform: translateX(-100%); }
             100% { transform: translateX(300%); }
@@ -682,11 +1026,7 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             color: #92400E;
             border: 1px solid #FDE68A;
         }
-        .upload-status-row {
-            display: flex;
-            align-items: flex-start;
-            gap: 0.45rem;
-        }
+        .upload-status-row { display: flex; align-items: flex-start; gap: 0.45rem; }
         .upload-progress-track {
             margin-top: 0.45rem;
             height: 6px;
@@ -720,10 +1060,7 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             border-color: #FDE68A;
             color: #92400E;
         }
-        .modal-card .btn:disabled {
-            opacity: 0.72;
-            cursor: not-allowed;
-        }
+        .modal-card .btn:disabled { opacity: 0.72; cursor: not-allowed; }
     </style>
     <script>
         const EBOOK_UPLOAD_LIMITS = <?= json_encode($uploadLimitConfig, JSON_UNESCAPED_SLASHES) ?>;
@@ -745,12 +1082,12 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                 warning:       { bg: '#FEF2F2', border: '#FECACA', color: '#991B1B' }
             };
             const st = styles[kind] || styles.info;
-            const o = opts || {};
-            boxEl.style.display = 'block';
+            const o  = opts || {};
+            boxEl.style.display    = 'block';
             boxEl.style.background = st.bg;
-            boxEl.style.border = '1px solid ' + st.border;
-            boxEl.style.color = st.color;
-            boxEl.innerHTML = '';
+            boxEl.style.border     = '1px solid ' + st.border;
+            boxEl.style.color      = st.color;
+            boxEl.innerHTML        = '';
 
             const row = document.createElement('div');
             row.className = 'upload-status-row';
@@ -778,161 +1115,88 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             }
         }
 
-        function setSelectMatchedValue(selectEl, rawVal) {
-            if (!selectEl) return false;
-            const target = String(rawVal || '').trim().toLowerCase();
-            if (target === '') {
-                selectEl.value = '';
-                return false;
+        function suggestSubjectCodeJS(subjectName) {
+            const trimmed = String(subjectName || '').trim().replace(/\s+/g, ' ');
+            if (!trimmed) return 'GEN';
+            const courseMatch = trimmed.match(/^([A-Za-z]{2,8})\s*[-–]?\s*(\d{2,4}[A-Za-z]?)\b/);
+            if (courseMatch) {
+                return (courseMatch[1] + courseMatch[2]).toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 20);
             }
-            const opts = Array.from(selectEl.options || []);
-            const found = opts.find(function (o) {
-                return o.value.trim().toLowerCase() === target;
-            });
-            if (found) {
-                selectEl.value = found.value;
-                return true;
-            }
-            return false;
+            const stopWords = ['of', 'and', 'the', 'in', 'for', 'to', 'on', 'with', 'a', 'an'];
+            const words = trimmed.split(/[^A-Za-z0-9]+/).filter(Boolean);
+            let sigWords = words.filter(function (w) { return stopWords.indexOf(w.toLowerCase()) === -1; }).map(function (w) { return w.toUpperCase(); });
+            if (sigWords.length === 0) sigWords = words.map(function (w) { return w.toUpperCase(); });
+            if (sigWords.length === 0) return 'GEN';
+            if (sigWords.length === 1) return sigWords[0].slice(0, 4);
+            let initials = sigWords.map(function (sw) { return sw.charAt(0); }).join('');
+            if (initials.length < 2) initials = sigWords[0].slice(0, 4);
+            return initials.slice(0, 12);
         }
 
-        function matchSubjectSelectByMeta(selectEl, subjVal, campusVal) {
-            if (!selectEl) return false;
-            const sTarget = String(subjVal || '').trim().toLowerCase();
-            const cTarget = String(campusVal || '').trim().toLowerCase();
-            if (sTarget === '') return false;
-            const opts = Array.from(selectEl.options || []).filter(function (o) {
-                return o.value !== '';
-            });
-            // 1. Exact Subject + Campus match
-            if (cTarget !== '') {
-                const exact = opts.find(function (o) {
-                    return (o.getAttribute('data-subject-name') || '').trim().toLowerCase() === sTarget
-                        && (o.getAttribute('data-campus') || '').trim().toLowerCase() === cTarget;
-                });
-                if (exact) {
-                    selectEl.value = exact.value;
-                    return true;
-                }
+        function updateSubjectCodePreview(prefix) {
+            if (window.JHCSCSubjectPicker) {
+                window.JHCSCSubjectPicker.syncUI(prefix);
             }
-            // 2. Fallback to Subject match if uniquely determined (or matches Subject Name cleanly)
-            const bySubject = opts.filter(function (o) {
-                return (o.getAttribute('data-subject-name') || '').trim().toLowerCase() === sTarget;
-            });
-            if (bySubject.length === 1) {
-                selectEl.value = bySubject[0].value;
-                return true;
-            }
-            return false;
         }
 
         function applyMetadataToInputs(prefix, meta, fallbackTitle, respectManualEdits) {
-            const matchHint = document.getElementById(prefix + 'subject_match_hint');
-            if (matchHint) {
-                matchHint.style.display = 'none';
-                matchHint.textContent = '';
-            }
-
-            const subjSelect = document.getElementById(prefix + 'subject_id');
+            const subjInput = document.getElementById(prefix + 'subject');
             let subjectFilled = false;
-            if (subjSelect) {
-                const rawSubj = (meta.subject || '').trim();
-                const rawCamp = (meta.campus || '').trim();
-                if (respectManualEdits) {
-                    const isEmpty = subjSelect.value.trim() === '';
-                    const wasAuto = subjSelect.dataset.autofilled === '1';
-                    if (isEmpty || wasAuto) {
-                        if (rawSubj !== '' && matchSubjectSelectByMeta(subjSelect, rawSubj, rawCamp)) {
-                            subjSelect.dataset.autofilled = '1';
-                            subjectFilled = true;
-                        } else {
-                            if (wasAuto) {
-                                subjSelect.value = '';
-                                subjSelect.dataset.autofilled = '1';
-                            }
-                            if (rawSubj !== '' && matchHint) {
-                                matchHint.textContent = 'Embedded tag "' + rawSubj + (rawCamp ? (' — ' + rawCamp) : '') + '" is not in your established Subjects list yet. Pick a Subject above or add it on the Subjects page.';
-                                matchHint.style.display = 'block';
-                            }
-                        }
-                    }
-                } else if (rawSubj !== '' && matchSubjectSelectByMeta(subjSelect, rawSubj, rawCamp)) {
+            const rawSubj = (meta.subject || '').trim();
+
+            if (subjInput && rawSubj !== '') {
+                if (!respectManualEdits || subjInput.value.trim() === '' || subjInput.dataset.autofilled === '1') {
+                    subjInput.value = rawSubj;
+                    if (respectManualEdits) subjInput.dataset.autofilled = '1';
                     subjectFilled = true;
                 }
             }
+            if (subjInput) {
+                updateSubjectCodePreview(prefix);
+            }
 
             const map = [
-                ['title',                  (meta.title && meta.title.trim()) ? meta.title : (fallbackTitle || '')],
-                ['author',                 meta.author || ''],
-                ['publisher',              meta.publisher || ''],
-                ['year_ed',                meta.year_published_edition || ''],
-                ['language',               meta.language || ''],
-                ['isbn',                   meta.isbn || ''],
-                ['tags',                   meta.tags || ''],
-                ['desc',                   meta.description || '']
+                ['title',     (meta.title && meta.title.trim()) ? meta.title : (fallbackTitle || '')],
+                ['author',    meta.author || ''],
+                ['publisher', meta.publisher || ''],
+                ['year_ed',   meta.year_published_edition || ''],
+                ['language',  meta.language || ''],
+                ['isbn',      meta.isbn || ''],
+                ['tags',      meta.tags || ''],
+                ['desc',      meta.description || '']
             ];
             let filled = subjectFilled ? 1 : 0;
-            map.forEach(([suffix, val]) => {
+            map.forEach(function ([suffix, val]) {
                 const el = document.getElementById(prefix + suffix);
                 if (!el) return;
-                const isSelect = el.tagName === 'SELECT';
                 if (respectManualEdits) {
                     const isEmpty = el.value.trim() === '';
                     const wasAuto = el.dataset.autofilled === '1';
                     if (!isEmpty && !wasAuto) return;
                     if (val !== '') {
-                        if (isSelect) {
-                            if (setSelectMatchedValue(el, val)) {
-                                el.dataset.autofilled = '1';
-                                filled++;
-                            } else if (wasAuto) {
-                                el.value = '';
-                                el.dataset.autofilled = '1';
-                            }
-                        } else {
-                            el.value = val;
-                            el.dataset.autofilled = '1';
-                            filled++;
-                        }
+                        el.value = val;
+                        el.dataset.autofilled = '1';
+                        filled++;
                     } else if (wasAuto) {
                         el.value = '';
                         el.dataset.autofilled = '1';
                     }
                 } else if (val !== '') {
-                    if (isSelect) {
-                        if (setSelectMatchedValue(el, val)) {
-                            filled++;
-                        }
-                    } else {
-                        el.value = val;
-                        filled++;
-                    }
+                    el.value = val;
+                    filled++;
                 }
             });
+            if (window.JHCSCTagInput) {
+                window.JHCSCTagInput.render(prefix);
+            }
             return filled;
         }
 
-        window.__coverPickerState = window.__coverPickerState || {};
-        function getCoverState(prefix) {
-            if (!window.__coverPickerState[prefix]) {
-                window.__coverPickerState[prefix] = {
-                    bookFile: null,
-                    renderedDataUrl: '',
-                    epubPreviewDataUrl: '',
-                    customDataUrl: '',
-                    renderToken: 0,
-                    baseCoverUrl: ''
-                };
-            }
-            return window.__coverPickerState[prefix];
-        }
-
-        function setCoverPortraitPreview(prefix, imgUrl, hintText, showClear) {
+        function setCoverPortraitPreview(prefix, imgUrl, hintText) {
             const box         = document.getElementById(prefix + 'cover_portrait');
             const img         = document.getElementById(prefix + 'cover_preview_img');
             const placeholder = document.getElementById(prefix + 'cover_placeholder');
             const hint        = document.getElementById(prefix + 'cover_hint');
-            const clearBtn    = document.getElementById(prefix + 'cover_clear_btn');
 
             if (box) box.classList.toggle('has-preview', !!imgUrl);
             if (img && placeholder) {
@@ -947,103 +1211,6 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                 }
             }
             if (hint && hintText !== undefined) hint.textContent = hintText;
-            if (clearBtn) clearBtn.style.display = showClear ? 'inline-flex' : 'none';
-        }
-
-        function refreshAutoCoverDisplay(prefix) {
-            const state      = getCoverState(prefix);
-            const hiddenData = document.getElementById(prefix + 'rendered_cover_data');
-            const autoCb     = document.getElementById(prefix + 'auto_cover');
-
-            if (state.customDataUrl) {
-                if (hiddenData) hiddenData.value = '';
-                setCoverPortraitPreview(prefix, state.customDataUrl, 'Custom cover image selected.', true);
-                return;
-            }
-
-            if (autoCb && !autoCb.checked) {
-                if (hiddenData) hiddenData.value = '';
-                setCoverPortraitPreview(prefix, '', 'Auto-cover disabled. Click portrait to upload an image or leave empty.', false);
-                return;
-            }
-
-            if (state.renderedDataUrl) {
-                if (hiddenData) hiddenData.value = state.renderedDataUrl;
-                setCoverPortraitPreview(prefix, state.renderedDataUrl, 'Rendered Page 1 as cover thumbnail (optional).', true);
-                return;
-            }
-
-            if (state.epubPreviewDataUrl) {
-                if (hiddenData) hiddenData.value = '';
-                setCoverPortraitPreview(prefix, state.epubPreviewDataUrl, 'Extracted cover from EPUB (optional).', true);
-                return;
-            }
-
-            if (hiddenData) hiddenData.value = '';
-            setCoverPortraitPreview(prefix, '', 'Select a custom JPG, PNG, or WEBP cover, or auto-render from the uploaded book.', false);
-        }
-
-        function handleCustomCoverSelect(inputEl, prefix) {
-            const state = getCoverState(prefix);
-            const file  = inputEl.files && inputEl.files[0];
-            const matchHint = document.getElementById(prefix + 'subject_match_hint');
-            if (matchHint) {
-                matchHint.style.display = 'none';
-                matchHint.textContent = '';
-            }
-            if (!file) {
-                state.customDataUrl = '';
-                if (prefix === 'ed_') {
-                    setCoverPortraitPreview('ed_', state.baseCoverUrl || '', state.baseCoverUrl ? 'Current cover image — click portrait to replace.' : 'No cover image yet. Click portrait to upload one.', false);
-                } else {
-                    refreshAutoCoverDisplay(prefix);
-                }
-                return;
-            }
-            const reader = new FileReader();
-            reader.onload = function (ev) {
-                state.customDataUrl = String(ev.target && ev.target.result ? ev.target.result : '');
-                if (prefix === 'ed_') {
-                    setCoverPortraitPreview('ed_', state.customDataUrl, 'New cover selected: ' + file.name, true);
-                } else {
-                    refreshAutoCoverDisplay(prefix);
-                }
-            };
-            reader.readAsDataURL(file);
-        }
-
-        function clearCoverSelection(prefix) {
-            const state     = getCoverState(prefix);
-            const fileInput = document.getElementById(prefix + 'cover');
-            const autoCb    = document.getElementById(prefix + 'auto_cover');
-
-            if (state.customDataUrl) {
-                state.customDataUrl = '';
-                if (fileInput) fileInput.value = '';
-                if (prefix === 'ed_') {
-                    setCoverPortraitPreview('ed_', state.baseCoverUrl || '', state.baseCoverUrl ? 'Current cover image — click portrait to replace.' : 'No cover image yet. Click portrait to upload one.', false);
-                } else {
-                    refreshAutoCoverDisplay(prefix);
-                }
-                return;
-            }
-
-            if (autoCb && autoCb.checked) {
-                autoCb.checked = false;
-                refreshAutoCoverDisplay(prefix);
-            }
-        }
-
-        function handleAutoCoverToggle(prefix) {
-            const state  = getCoverState(prefix);
-            const autoCb = document.getElementById(prefix + 'auto_cover');
-            if (!autoCb) return;
-
-            if (autoCb.checked && !state.customDataUrl && state.bookFile && /\.pdf$/i.test(state.bookFile.name) && !state.renderedDataUrl) {
-                renderPdfPage1Thumbnail(state.bookFile, prefix);
-            } else {
-                refreshAutoCoverDisplay(prefix);
-            }
         }
 
         function ensurePdfJsLoaded() {
@@ -1063,27 +1230,13 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                     }
                     resolve(window.pdfjsLib);
                 };
-                s.onerror = function () {
-                    reject(new Error('Could not load PDF renderer library.'));
-                };
+                s.onerror = function () { reject(new Error('Could not load PDF renderer library.')); };
                 document.head.appendChild(s);
             });
             return window.__pdfJsLoadPromise;
         }
 
-        async function renderPdfPage1Thumbnail(file, prefix) {
-            const state  = getCoverState(prefix);
-            const autoCb = document.getElementById(prefix + 'auto_cover');
-            const myToken = ++state.renderToken;
-            if (!file || !/\.pdf$/i.test(file.name) || (autoCb && !autoCb.checked)) {
-                return;
-            }
-
-            const hint = document.getElementById(prefix + 'cover_hint');
-            if (hint && !state.customDataUrl) {
-                hint.textContent = 'Rendering Page 1 as cover thumbnail...';
-            }
-
+        async function renderPdfPage1PreviewOnly(file, prefix, token) {
             let blobUrl = '';
             let loadingTask = null;
             try {
@@ -1092,10 +1245,8 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                 loadingTask = pdfLib.getDocument({ url: blobUrl });
                 const pdf = await loadingTask.promise;
                 const page = await pdf.getPage(1);
-
                 const baseViewport = page.getViewport({ scale: 1 });
-                const targetWidth = 420;
-                const scale = Math.max(0.4, Math.min(2.0, targetWidth / Math.max(1, baseViewport.width)));
+                const scale = Math.max(0.4, Math.min(1.6, 320 / Math.max(1, baseViewport.width)));
                 const viewport = page.getViewport({ scale: scale });
 
                 const canvas = document.createElement('canvas');
@@ -1106,26 +1257,13 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                 ctx.fillRect(0, 0, canvas.width, canvas.height);
 
                 await page.render({ canvasContext: ctx, viewport: viewport }).promise;
-                const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
-
-                if (state.renderToken !== myToken || isLockedBook(prefix)) return;
-                state.renderedDataUrl = dataUrl;
-                refreshAutoCoverDisplay(prefix);
+                const ls = getLockedState(prefix);
+                if (ls.inspectToken !== token || isLockedBook(prefix)) return;
+                setCoverPortraitPreview(prefix, canvas.toDataURL('image/jpeg', 0.82), 'Live Page 1 preview (no separate image file saved).');
             } catch (err) {
-                if (state.renderToken !== myToken) return;
-                state.renderedDataUrl = '';
                 const isPasswordErr = !!(err && (err.name === 'PasswordException' || /password/i.test(String(err.message || ''))));
                 if (isPasswordErr) {
-                    const pwdMsg = 'This e-book requires a password and is not accepted right now.';
-                    markLockedBook(prefix, pwdMsg, true);
-                    refreshAutoCoverDisplay(prefix);
-                    if (hint && !state.customDataUrl) {
-                        hint.textContent = 'Password-protected e-books are not accepted.';
-                    }
-                    return;
-                }
-                if (hint && !state.customDataUrl) {
-                    hint.textContent = 'Could not render Page 1 thumbnail (file may be encrypted or non-standard). You can still upload a cover manually.';
+                    markLockedBook(prefix, 'This e-book requires a password and is not accepted right now.', true);
                 }
             } finally {
                 if (loadingTask && typeof loadingTask.destroy === 'function') {
@@ -1142,18 +1280,14 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             }
             return window.__lockedBookState[prefix];
         }
-        function isLockedBook(prefix) {
-            return !!getLockedState(prefix).locked;
-        }
+        function isLockedBook(prefix) { return !!getLockedState(prefix).locked; }
         function markLockedBook(prefix, message, notifyToast) {
             const ls = getLockedState(prefix);
             const alreadyLocked = ls.locked;
             ls.locked = true;
             ls.message = message || 'This e-book requires a password and is not accepted right now.';
             const statusBox = document.getElementById(prefix + 'meta_status');
-            if (statusBox) {
-                setMetaStatusBox(statusBox, 'warning', ls.message);
-            }
+            if (statusBox) setMetaStatusBox(statusBox, 'warning', ls.message);
             if (notifyToast && !alreadyLocked && typeof Toast !== 'undefined' && typeof Toast.warning === 'function') {
                 Toast.warning(ls.message, { title: 'Password Required' });
             }
@@ -1182,12 +1316,8 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             const pillTxtEl = document.getElementById(prefix + 'file_loading_pill_text');
             const submitBtn = document.getElementById(prefix + 'submit_btn');
 
-            if (pillEl) {
-                pillEl.style.display = isLoading ? 'inline-flex' : 'none';
-            }
-            if (pillTxtEl && pillLabel) {
-                pillTxtEl.textContent = pillLabel;
-            }
+            if (pillEl) pillEl.style.display = isLoading ? 'inline-flex' : 'none';
+            if (pillTxtEl && pillLabel) pillTxtEl.textContent = pillLabel;
             if (submitBtn && !ls.submitting) {
                 submitBtn.disabled = !!isLoading;
                 setUploadButtonContent(submitBtn, !!isLoading, isLoading ? 'Reading File Tags...' : 'Upload & Save');
@@ -1205,9 +1335,7 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                 submitBtn.disabled = !!isSubmitting;
                 setUploadButtonContent(submitBtn, !!isSubmitting, isSubmitting ? 'Uploading & Saving...' : 'Upload & Save');
             }
-            if (cancelBtn) {
-                cancelBtn.disabled = !!isSubmitting;
-            }
+            if (cancelBtn) cancelBtn.disabled = !!isSubmitting;
             if (!boxEl) return;
 
             if (!isSubmitting) {
@@ -1232,7 +1360,7 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             const txt = document.createElement('span');
             txt.textContent = isLarge
                 ? ('Uploading large book (' + formatUploadByteSize(file.size) + ') & saving to NAS... Large books usually take longer to upload. Please keep this page open.')
-                : 'Uploading e-book and saving metadata to NAS... Please wait.';
+                : 'Uploading e-book and writing metadata to NAS... Please wait.';
             row.appendChild(txt);
             boxEl.appendChild(row);
 
@@ -1246,9 +1374,7 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
 
         function closeUploadEbookModal(modalId, prefix) {
             const ls = getLockedState(prefix);
-            if (ls.submitting) {
-                return;
-            }
+            if (ls.submitting) return;
             if (ls.xhr) {
                 try { ls.xhr.abort(); } catch (e) {}
                 ls.xhr = null;
@@ -1257,34 +1383,13 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             ls.inspectPromise = null;
             setFileInspectLoading(prefix, false, '');
             const modalEl = document.getElementById(modalId);
-            if (modalEl) {
-                modalEl.classList.remove('open');
-            }
-        }
-
-        window.addEventListener('pageshow', function (ev) {
-            if (ev && ev.persisted && window.__lockedBookState) {
-                Object.keys(window.__lockedBookState).forEach(function (pfx) {
-                    setSubmitLoadingState(pfx, false, null);
-                    setFileInspectLoading(pfx, false, '');
-                });
-            }
-        });
-
-        window.__dupCheckState = window.__dupCheckState || {};
-        function getDupState(prefix) {
-            if (!window.__dupCheckState[prefix]) {
-                window.__dupCheckState[prefix] = { timer: null, list: [] };
-            }
-            return window.__dupCheckState[prefix];
+            if (modalEl) modalEl.classList.remove('open');
         }
 
         function formatDuplicateReasonLabel(reasonsStr) {
             const parts = String(reasonsStr || '')
                 .split(',')
-                .map(function (part) {
-                    return part.trim().replace(/^Same\s+/i, '');
-                })
+                .map(function (part) { return part.trim().replace(/^Same\s+/i, ''); })
                 .filter(Boolean);
             return parts.length > 0 ? parts.join(', ') : 'Match';
         }
@@ -1295,16 +1400,13 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
 
             const heading = document.createElement('strong');
             heading.className = 'dup-warning-heading';
-            heading.textContent = dups.length > 1
-                ? ('Duplicate found (' + dups.length + ' matches)')
-                : 'Duplicate found';
+            heading.textContent = dups.length > 1 ? ('Duplicate found (' + dups.length + ' matches)') : 'Duplicate found';
             panel.appendChild(heading);
 
             const ul = document.createElement('ul');
             ul.className = 'dup-warning-list';
             dups.forEach(function (d) {
                 const li = document.createElement('li');
-
                 const label = document.createElement('span');
                 label.className = 'dup-reason-label';
                 label.textContent = formatDuplicateReasonLabel(d.reasons) + ':';
@@ -1315,7 +1417,7 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                 titleEl.textContent = d.title || 'Untitled';
                 li.appendChild(titleEl);
 
-                const metaText = [d.subject || '', d.status === 'archived' ? 'Archived' : 'Active']
+                const metaText = [d.book_code || '', d.subject || '', d.status === 'archived' ? 'Archived' : 'Active']
                     .filter(Boolean)
                     .join(' • ');
                 if (metaText) {
@@ -1332,36 +1434,31 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
 
         function renderDuplicateWarningBox(prefix, dups) {
             const box = document.getElementById(prefix + 'dup_warning');
-            const st  = getDupState(prefix);
-            st.list = Array.isArray(dups) ? dups : [];
             if (!box) return;
-
+            const list = Array.isArray(dups) ? dups : [];
             box.innerHTML = '';
-            if (st.list.length === 0) {
+            if (list.length === 0) {
                 box.style.display = 'none';
                 box.className = 'dup-warning-box';
                 return;
             }
-
-            const built = buildDuplicateWarningBoxElement(st.list);
-            while (built.firstChild) {
-                box.appendChild(built.firstChild);
-            }
+            const built = buildDuplicateWarningBoxElement(list);
+            while (built.firstChild) box.appendChild(built.firstChild);
             box.style.display = 'block';
         }
 
         async function checkUploadDuplicates(prefix) {
-            const titleEl   = document.getElementById(prefix + 'title');
-            const authorEl  = document.getElementById(prefix + 'author');
-            const isbnEl    = document.getElementById(prefix + 'isbn');
-            const fileEl    = document.getElementById(prefix + 'ebook_file');
-            const ebookIdEl = document.getElementById(prefix + 'ebook_id');
+            const titleEl    = document.getElementById(prefix + 'title');
+            const authorEl   = document.getElementById(prefix + 'author');
+            const isbnEl     = document.getElementById(prefix + 'isbn');
+            const fileEl     = document.getElementById(prefix + 'ebook_file');
+            const bookCodeEl = document.getElementById(prefix + 'book_code');
 
-            const title     = titleEl ? titleEl.value.trim() : '';
-            const author    = authorEl ? authorEl.value.trim() : '';
-            const isbn      = isbnEl ? isbnEl.value.trim() : '';
-            const filename  = (fileEl && fileEl.files && fileEl.files[0]) ? fileEl.files[0].name : '';
-            const excludeId = ebookIdEl ? ebookIdEl.value.trim() : '';
+            const title       = titleEl ? titleEl.value.trim() : '';
+            const author      = authorEl ? authorEl.value.trim() : '';
+            const isbn        = isbnEl ? isbnEl.value.trim() : '';
+            const filename    = (fileEl && fileEl.files && fileEl.files[0]) ? fileEl.files[0].name : '';
+            const excludeCode = bookCodeEl ? bookCodeEl.value.trim() : '';
 
             if (!title && !isbn && !filename) {
                 renderDuplicateWarningBox(prefix, []);
@@ -1375,9 +1472,7 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                 fd.append('author', author);
                 fd.append('isbn', isbn);
                 fd.append('filename', filename);
-                if (excludeId) {
-                    fd.append('exclude_ebook_id', excludeId);
-                }
+                if (excludeCode) fd.append('exclude_book_code', excludeCode);
                 const res = await fetch('ebooks.php', {
                     method: 'POST',
                     headers: { 'X-Requested-With': 'XMLHttpRequest' },
@@ -1388,18 +1483,8 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                 renderDuplicateWarningBox(prefix, list);
                 return list;
             } catch (err) {
-                return getDupState(prefix).list || [];
+                return [];
             }
-        }
-
-        function scheduleDuplicateCheck(prefix) {
-            const confirmEl = document.getElementById(prefix + 'confirm_duplicate');
-            if (confirmEl) confirmEl.value = '0';
-            const st = getDupState(prefix);
-            if (st.timer) clearTimeout(st.timer);
-            st.timer = setTimeout(function () {
-                checkUploadDuplicates(prefix);
-            }, 280);
         }
 
         async function confirmDuplicateAction(dups, confirmLabel) {
@@ -1421,16 +1506,14 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
         }
 
         async function handleUploadBookSubmit(event, form, prefix) {
+            if (window.JHCSCTagInput) window.JHCSCTagInput.commitPending(prefix);
             const fileEl = document.getElementById(prefix + 'ebook_file');
             const selectedFile = (fileEl && fileEl.files && fileEl.files[0]) ? fileEl.files[0] : null;
             if (selectedFile && EBOOK_UPLOAD_LIMITS.max_bytes > 0 && selectedFile.size > EBOOK_UPLOAD_LIMITS.max_bytes) {
                 event.preventDefault();
                 const overMsg = 'File size (' + formatUploadByteSize(selectedFile.size) + ') exceeds the server HTTP upload limit (' + EBOOK_UPLOAD_LIMITS.max_label + '). Copy files this large directly into the NAS storage folder to auto-import.';
-                if (typeof Toast !== 'undefined' && typeof Toast.error === 'function') {
-                    Toast.error(overMsg, { title: 'File Too Large' });
-                } else {
-                    window.alert(overMsg);
-                }
+                if (typeof Toast !== 'undefined' && typeof Toast.error === 'function') Toast.error(overMsg, { title: 'File Too Large' });
+                else window.alert(overMsg);
                 return false;
             }
 
@@ -1441,7 +1524,6 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             }
 
             event.preventDefault();
-
             const ls = getLockedState(prefix);
             if (ls.inspectPromise) {
                 try { await ls.inspectPromise; } catch (e) {}
@@ -1449,15 +1531,8 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
 
             if (isLockedBook(prefix)) {
                 const rejectMsg = ls.message || 'This e-book requires a password and is not accepted right now.';
-                if (typeof Toast !== 'undefined' && typeof Toast.error === 'function') {
-                    Toast.error(rejectMsg, { title: 'Upload Rejected' });
-                } else {
-                    window.alert(rejectMsg);
-                }
-                const statusBox = document.getElementById(prefix + 'meta_status');
-                if (statusBox && typeof statusBox.scrollIntoView === 'function') {
-                    statusBox.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                }
+                if (typeof Toast !== 'undefined' && typeof Toast.error === 'function') Toast.error(rejectMsg, { title: 'Upload Rejected' });
+                else window.alert(rejectMsg);
                 return false;
             }
 
@@ -1468,7 +1543,7 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             const submitBtn = document.getElementById(prefix + 'submit_btn');
             if (submitBtn) {
                 submitBtn.disabled = true;
-                setUploadButtonContent(submitBtn, true, 'Checking Catalog...');
+                setUploadButtonContent(submitBtn, true, 'Checking NAS Catalog...');
             }
 
             const dups = await checkUploadDuplicates(prefix);
@@ -1508,18 +1583,13 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                 };
                 xhr.onload = function () {
                     if (xhr.status >= 200 && xhr.status < 300) {
-                        try {
-                            resolve(JSON.parse(xhr.responseText));
-                        } catch (e) {
-                            reject(e);
-                        }
+                        try { resolve(JSON.parse(xhr.responseText)); }
+                        catch (e) { reject(e); }
                     } else {
                         reject(new Error('HTTP ' + xhr.status));
                     }
                 };
-                xhr.onerror = function () {
-                    reject(new Error('Network error during metadata read'));
-                };
+                xhr.onerror = function () { reject(new Error('Network error during metadata read')); };
                 xhr.onabort = function () {
                     const abortErr = new Error('Inspection aborted');
                     abortErr.name = 'AbortError';
@@ -1527,7 +1597,6 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                 };
                 xhr.send(fd);
             });
-
             return { xhr: xhr, promise: promise };
         }
 
@@ -1536,8 +1605,6 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             const statusBox = document.getElementById(prefix + 'meta_status');
             const inspectedEl = document.getElementById(prefix + 'meta_inspected');
             const confirmEl = document.getElementById(prefix + 'confirm_duplicate');
-            const hint = document.getElementById(prefix + 'cover_hint');
-            const state = getCoverState(prefix);
             const ls = getLockedState(prefix);
 
             if (ls.xhr) {
@@ -1546,65 +1613,38 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             }
             const inspectToken = ++ls.inspectToken;
 
-            state.bookFile = file || null;
-            state.renderedDataUrl = '';
-            state.epubPreviewDataUrl = '';
-            state.renderToken++;
             clearLockedBook(prefix);
             ls.inspectPromise = null;
             setFileInspectLoading(prefix, false, '');
-
             if (confirmEl) confirmEl.value = '0';
             if (inspectedEl) inspectedEl.value = '0';
-            const matchHint = document.getElementById(prefix + 'subject_match_hint');
-            if (matchHint) {
-                matchHint.style.display = 'none';
-                matchHint.textContent = '';
-            }
+            renderDuplicateWarningBox(prefix, []);
+
             if (!file) {
                 if (statusBox) statusBox.style.display = 'none';
-                renderDuplicateWarningBox(prefix, []);
-                refreshAutoCoverDisplay(prefix);
+                setCoverPortraitPreview(prefix, '', '');
                 return;
             }
 
             const baseTitle = file.name.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' ').replace(/\s+/g, ' ').trim();
-            const isOverServerLimit = (EBOOK_UPLOAD_LIMITS.max_bytes > 0 && file.size > EBOOK_UPLOAD_LIMITS.max_bytes);
-            if (isOverServerLimit) {
+            if (EBOOK_UPLOAD_LIMITS.max_bytes > 0 && file.size > EBOOK_UPLOAD_LIMITS.max_bytes) {
                 applyMetadataToInputs(prefix, {}, baseTitle, true);
-                refreshAutoCoverDisplay(prefix);
-                setMetaStatusBox(
-                    statusBox,
-                    'warning',
-                    'File size (' + formatUploadByteSize(file.size) + ') exceeds the server HTTP upload limit (' + EBOOK_UPLOAD_LIMITS.max_label + '). Copy files this large directly into the NAS storage folder to auto-import with metadata.'
-                );
+                setMetaStatusBox(statusBox, 'warning', 'File size (' + formatUploadByteSize(file.size) + ') exceeds the server HTTP upload limit (' + EBOOK_UPLOAD_LIMITS.max_label + ').');
                 return;
             }
 
-            const isPdf = /\.pdf$/i.test(file.name);
-            const autoCb = document.getElementById(prefix + 'auto_cover');
-            if (isPdf && autoCb && autoCb.checked) {
-                if (file.size <= EBOOK_UPLOAD_LIMITS.cover_bytes) {
-                    renderPdfPage1Thumbnail(file, prefix);
-                } else {
-                    refreshAutoCoverDisplay(prefix);
-                    if (hint && !state.customDataUrl) {
-                        hint.textContent = 'Large PDF (> 512 MB): Browser Page 1 preview skipped; upload a cover manually if needed.';
-                    }
-                }
+            if (/\.pdf$/i.test(file.name) && file.size <= EBOOK_UPLOAD_LIMITS.cover_bytes) {
+                renderPdfPage1PreviewOnly(file, prefix, inspectToken);
             } else {
-                refreshAutoCoverDisplay(prefix);
+                setCoverPortraitPreview(prefix, '', 'Reading embedded cover...');
             }
 
             const isLargeFile = (file.size >= EBOOK_UPLOAD_LIMITS.large_warn_bytes);
             const sizeText    = formatUploadByteSize(file.size);
             const boxKind     = isLargeFile ? 'large_loading' : 'loading';
-            const initialMsg  = isLargeFile
-                ? ('Large book (' + sizeText + ') — reading embedded metadata... Large books usually take longer to load.')
-                : ('Reading PDF/EPUB metadata (' + sizeText + ')...');
 
             setFileInspectLoading(prefix, true, isLargeFile ? 'Loading large file...' : 'Reading tags...');
-            setMetaStatusBox(statusBox, boxKind, initialMsg, {
+            setMetaStatusBox(statusBox, boxKind, 'Reading PDF/EPUB metadata (' + sizeText + ')...', {
                 spinner: true,
                 progress: 0,
                 indeterminate: !isLargeFile
@@ -1613,30 +1653,12 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             const req = uploadInspectXhr(file, function (loaded, total) {
                 if (ls.inspectToken !== inspectToken) return;
                 const pct = Math.round((loaded / total) * 100);
-                setFileInspectLoading(
-                    prefix,
-                    true,
-                    pct < 100 ? ('Reading file (' + pct + '%)...') : 'Extracting tags...'
-                );
-                if (pct < 100) {
-                    const msg = isLargeFile
-                        ? ('Large book (' + sizeText + ') — loading ' + pct + '% (' + formatUploadByteSize(loaded) + ' / ' + sizeText + ')... Large books usually take longer to load.')
-                        : ('Reading PDF/EPUB metadata (' + pct + '%)...');
-                    setMetaStatusBox(statusBox, boxKind, msg, {
-                        spinner: true,
-                        progress: pct,
-                        indeterminate: false
-                    });
-                } else {
-                    const msg = isLargeFile
-                        ? ('Large book (' + sizeText + ') — extracting embedded tags on server... Large books usually take longer to load.')
-                        : 'Extracting embedded tags on server...';
-                    setMetaStatusBox(statusBox, boxKind, msg, {
-                        spinner: true,
-                        progress: 100,
-                        indeterminate: true
-                    });
-                }
+                setFileInspectLoading(prefix, true, pct < 100 ? ('Reading file (' + pct + '%)...') : 'Extracting tags...');
+                setMetaStatusBox(statusBox, boxKind, pct < 100 ? ('Reading PDF/EPUB metadata (' + pct + '%)...') : 'Extracting embedded tags on server...', {
+                    spinner: true,
+                    progress: pct,
+                    indeterminate: pct >= 100
+                });
             });
 
             ls.xhr = req.xhr;
@@ -1648,23 +1670,14 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
                     return;
                 }
                 if (data.locked) {
-                    state.renderToken++;
-                    state.renderedDataUrl = '';
-                    state.epubPreviewDataUrl = '';
                     markLockedBook(prefix, data.message, true);
-                    renderDuplicateWarningBox(prefix, []);
-                    refreshAutoCoverDisplay(prefix);
-                    if (hint && !state.customDataUrl) {
-                        hint.textContent = 'Password-protected e-books are not accepted.';
-                    }
+                    setCoverPortraitPreview(prefix, '', 'Password-protected e-books are not accepted.');
                     return;
                 }
                 applyMetadataToInputs(prefix, data.metadata || {}, data.fallback_title || baseTitle, true);
-                renderDuplicateWarningBox(prefix, data.duplicates || []);
                 if (data.cover_preview) {
-                    state.epubPreviewDataUrl = data.cover_preview;
+                    setCoverPortraitPreview(prefix, data.cover_preview, 'Live EPUB cover preview (streamed directly from file).');
                 }
-                refreshAutoCoverDisplay(prefix);
                 if (inspectedEl) inspectedEl.value = '1';
                 setMetaStatusBox(statusBox, 'success', data.message);
             })();
@@ -1672,21 +1685,15 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             try {
                 await doInspect;
             } catch (err) {
-                if (ls.inspectToken !== inspectToken || (err && err.name === 'AbortError')) {
-                    return;
-                }
-                console.error(err);
+                if (ls.inspectToken !== inspectToken || (err && err.name === 'AbortError')) return;
                 if (!isLockedBook(prefix)) {
                     applyMetadataToInputs(prefix, {}, baseTitle, true);
-                    checkUploadDuplicates(prefix);
-                    setMetaStatusBox(statusBox, 'info', 'Could not preview embedded tags; Title pre-filled from filename and server will extract metadata upon upload.');
+                    setMetaStatusBox(statusBox, 'info', 'Could not preview embedded tags; Title pre-filled from filename.');
                 }
             } finally {
                 if (ls.inspectToken === inspectToken) {
                     ls.xhr = null;
-                    if (ls.inspectPromise === doInspect) {
-                        ls.inspectPromise = null;
-                    }
+                    if (ls.inspectPromise === doInspect) ls.inspectPromise = null;
                     setFileInspectLoading(prefix, false, '');
                 }
             }
@@ -1697,9 +1704,10 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
 }
 
 /**
- * Render the shared Edit E-Book Metadata Modal and its JS opener.
+ * Render the shared Edit E-Book Metadata Modal (writes directly to the NAS `.pdf` / `.epub` file).
  */
 function renderEditEbookModal(array $establishedSubjects = []): void {
+    renderSubjectDatalistAndJs($establishedSubjects);
     ?>
     <div class="modal-backdrop" id="editBookModal">
         <div class="modal-card modal-ebook">
@@ -1708,9 +1716,9 @@ function renderEditEbookModal(array $establishedSubjects = []): void {
                 <button type="button" class="modal-close" onclick="document.getElementById('editBookModal').classList.remove('open')">&times;</button>
             </div>
 
-            <form method="POST" action="ebooks.php" enctype="multipart/form-data" onsubmit="return handleEditBookSubmit(event, this)">
+            <form method="POST" action="ebooks.php" onsubmit="return handleEditBookSubmit(event, this)">
                 <input type="hidden" name="action" value="edit_ebook">
-                <input type="hidden" id="ed_ebook_id" name="ebook_id" value="">
+                <input type="hidden" id="ed_book_code" name="book_code" value="">
                 <input type="hidden" id="ed_confirm_duplicate" name="confirm_duplicate" value="0">
 
                 <div class="modal-ebook-body">
@@ -1727,59 +1735,54 @@ function renderEditEbookModal(array $establishedSubjects = []): void {
 
                     <div class="form-group">
                         <label for="ed_title">Title of Book/Reference</label>
-                        <input type="text" id="ed_title" name="title" required oninput="scheduleDuplicateCheck('ed_')">
+                        <input type="text" id="ed_title" name="title" required>
                     </div>
 
                     <div class="form-group">
-                        <label for="ed_subject_id">Subject <span class="opt">(Required — includes Campus)</span></label>
-                        <select id="ed_subject_id" name="subject_id" required>
-                            <option value="">-- Select Subject --</option>
-                            <?php renderSubjectSelectOptions($establishedSubjects); ?>
-                        </select>
+                        <label for="ed_subject">Subject</label>
+                        <?php renderSubjectComboPicker('ed_'); ?>
                     </div>
 
                     <div class="form-row">
                         <div class="form-group">
-                            <label for="ed_author">Author <span class="opt">(Optional)</span></label>
-                            <input type="text" id="ed_author" name="author" oninput="scheduleDuplicateCheck('ed_')">
+                            <label for="ed_author">Author</label>
+                            <input type="text" id="ed_author" name="author">
                         </div>
 
                         <div class="form-group">
-                            <label for="ed_publisher">Place of Publication / Publisher <span class="opt">(Optional)</span></label>
+                            <label for="ed_publisher">Place of Publication / Publisher</label>
                             <input type="text" id="ed_publisher" name="publisher">
                         </div>
                     </div>
 
                     <div class="form-row">
                         <div class="form-group">
-                            <label for="ed_year_ed">Year Published / Edition <span class="opt">(Optional)</span></label>
-                            <input type="text" id="ed_year_ed" name="year_published_edition" maxlength="100" placeholder="e.g. 2015 or 2015/3E">
+                            <label for="ed_year_ed">Year Published / Edition</label>
+                            <input type="text" id="ed_year_ed" name="year_published_edition" maxlength="100" placeholder="e.g. 2024 or 2024 / 4th ed.">
                         </div>
 
                         <div class="form-group">
-                            <label for="ed_language">Language <span class="opt">(Optional)</span></label>
+                            <label for="ed_language">Language</label>
                             <input type="text" id="ed_language" name="language" maxlength="50" placeholder="e.g. English">
                         </div>
                     </div>
 
-                    <div class="form-row">
+                    <div class="form-row" style="align-items: start;">
                         <div class="form-group">
-                            <label for="ed_isbn">ISBN <span class="opt">(Optional)</span></label>
-                            <input type="text" id="ed_isbn" name="isbn" maxlength="50" placeholder="e.g. 9780446581523" oninput="scheduleDuplicateCheck('ed_')">
+                            <label for="ed_isbn">ISBN</label>
+                            <input type="text" id="ed_isbn" name="isbn" maxlength="50" placeholder="e.g. 9780446581523">
                         </div>
 
                         <div class="form-group">
-                            <label for="ed_tags">Tags <span class="opt">(Optional — comma separated)</span></label>
-                            <input type="text" id="ed_tags" name="tags" maxlength="500" placeholder="e.g. sets, coding, logic">
+                            <label for="ed_tags_input">Tags</label>
+                            <?php renderTagPillInput('ed_'); ?>
                         </div>
                     </div>
 
                     <div class="form-group">
-                        <label for="ed_desc">Description <span class="opt">(Optional)</span></label>
+                        <label for="ed_desc">Description</label>
                         <textarea id="ed_desc" name="description" rows="3"></textarea>
                     </div>
-
-                    <?php renderCoverPortraitControl('ed_', false, 'Replace Cover Image'); ?>
 
                     <div id="ed_dup_warning" class="dup-warning-box" style="display: none;"></div>
                 </div>
@@ -1793,44 +1796,83 @@ function renderEditEbookModal(array $establishedSubjects = []): void {
     </div>
 
     <script>
+        window.__libLiveMetaCache = window.__libLiveMetaCache || new Map();
+        let editModalLoadToken = 0;
+
+        async function fetchSingleNasFileMetadata(bookCode) {
+            const key = String(bookCode || '').trim().toUpperCase();
+            if (!key) return null;
+            if (window.__libLiveMetaCache.has(key)) {
+                return window.__libLiveMetaCache.get(key);
+            }
+            const fd = new FormData();
+            fd.append('action', 'read_ebook_file_metadata');
+            fd.append('book_code', key);
+            const res = await fetch('ebooks.php', {
+                method: 'POST',
+                headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                body: fd
+            });
+            const data = await res.json();
+            if (data && data.ok && !data.locked && data.metadata) {
+                window.__libLiveMetaCache.set(key, data.metadata);
+                return data.metadata;
+            }
+            return null;
+        }
+
         function openEditBookModal(book) {
-            document.getElementById('ed_ebook_id').value = book.ebook_id || '';
+            const code = String(book.book_code || '').trim();
+            const myToken = ++editModalLoadToken;
+
+            document.getElementById('ed_book_code').value = code;
             document.getElementById('ed_confirm_duplicate').value = '0';
             document.getElementById('ed_title').value = book.title || '';
-            const edSubjSel = document.getElementById('ed_subject_id');
-            if (edSubjSel) {
-                edSubjSel.value = book.subject_id ? String(book.subject_id) : '';
-                if (!edSubjSel.value && book.subject) {
-                    matchSubjectSelectByMeta(edSubjSel, book.subject, book.campus || '');
-                }
-            }
+            const edSubjInput = document.getElementById('ed_subject');
+            if (edSubjInput) edSubjInput.value = book.subject || '';
+            if (window.JHCSCSubjectPicker) window.JHCSCSubjectPicker.syncUI('ed_');
             document.getElementById('ed_author').value = book.author || '';
             document.getElementById('ed_publisher').value = book.publisher || '';
             document.getElementById('ed_year_ed').value = book.year_published_edition || '';
             document.getElementById('ed_language').value = book.language || '';
             document.getElementById('ed_isbn').value = book.isbn || '';
-            document.getElementById('ed_tags').value = book.tags || '';
+            if (window.JHCSCTagInput) window.JHCSCTagInput.setFromString('ed_', book.tags || '');
+            else document.getElementById('ed_tags').value = book.tags || '';
             document.getElementById('ed_desc').value = book.description || '';
             document.getElementById('ed_file_path').value = book.file_path || '';
             const st = document.getElementById('ed_meta_status');
             if (st) st.style.display = 'none';
-            const edState = getCoverState('ed_');
-            edState.customDataUrl = '';
-            edState.baseCoverUrl = book.cover_url || '';
-            const edCoverInput = document.getElementById('ed_cover');
-            if (edCoverInput) edCoverInput.value = '';
-            setCoverPortraitPreview(
-                'ed_',
-                edState.baseCoverUrl,
-                edState.baseCoverUrl ? 'Current cover image — click portrait to replace.' : 'No cover image yet. Click portrait to upload one.',
-                false
-            );
             renderDuplicateWarningBox('ed_', []);
             document.getElementById('editBookModal').classList.add('open');
-            checkUploadDuplicates('ed_');
+
+            // Auto-load non-cached fields (`publisher`, `language`, `description`) live from the single NAS file
+            if (code && !book.description && !book.publisher && !book.language) {
+                const submitBtn = document.getElementById('ed_submit_btn');
+                if (submitBtn) {
+                    submitBtn.disabled = true;
+                    setUploadButtonContent(submitBtn, true, 'Loading NAS Fields...');
+                }
+                fetchSingleNasFileMetadata(code).then(function (liveMeta) {
+                    if (editModalLoadToken !== myToken) return;
+                    if (liveMeta) {
+                        const pubEl  = document.getElementById('ed_publisher');
+                        const langEl = document.getElementById('ed_language');
+                        const descEl = document.getElementById('ed_desc');
+                        if (pubEl && !pubEl.value) pubEl.value = liveMeta.publisher || '';
+                        if (langEl && !langEl.value) langEl.value = liveMeta.language || '';
+                        if (descEl && !descEl.value) descEl.value = liveMeta.description || '';
+                    }
+                }).catch(function () {}).finally(function () {
+                    if (editModalLoadToken === myToken && submitBtn) {
+                        submitBtn.disabled = false;
+                        setUploadButtonContent(submitBtn, false, 'Save Changes');
+                    }
+                });
+            }
         }
 
         async function handleEditBookSubmit(event, form) {
+            if (window.JHCSCTagInput) window.JHCSCTagInput.commitPending('ed_');
             const confirmEl = document.getElementById('ed_confirm_duplicate');
             if (confirmEl && confirmEl.value === '1') {
                 return true;
@@ -1842,60 +1884,42 @@ function renderEditEbookModal(array $establishedSubjects = []): void {
             const submitBtn = document.getElementById('ed_submit_btn');
             if (submitBtn) {
                 submitBtn.disabled = true;
-                setUploadButtonContent(submitBtn, true, 'Checking Catalog...');
+                setUploadButtonContent(submitBtn, true, 'Saving to NAS...');
             }
-            const dups = await checkUploadDuplicates('ed_');
-            if (submitBtn) {
-                submitBtn.disabled = false;
-                setUploadButtonContent(submitBtn, false, 'Save Changes');
-            }
-            if (!dups || dups.length === 0) {
-                if (confirmEl) confirmEl.value = '1';
-                form.submit();
-                return true;
-            }
-            if (await confirmDuplicateAction(dups, 'Save Anyway')) {
-                if (confirmEl) confirmEl.value = '1';
-                form.submit();
-            }
-            return false;
+            if (confirmEl) confirmEl.value = '1';
+            form.submit();
+            return true;
         }
 
         async function readExistingBookFileMetadata() {
-            const ebookId = document.getElementById('ed_ebook_id').value;
+            const bookCode = document.getElementById('ed_book_code').value;
             const statusBox = document.getElementById('ed_meta_status');
             const btn = document.getElementById('ed_read_meta_btn');
-            if (!ebookId) return;
+            if (!bookCode) return;
 
             if (btn) btn.disabled = true;
             setMetaStatusBox(statusBox, 'info', 'Reading embedded metadata from NAS file...');
             try {
                 const fd = new FormData();
                 fd.append('action', 'read_ebook_file_metadata');
-                fd.append('ebook_id', ebookId);
+                fd.append('book_code', bookCode);
                 const res = await fetch('ebooks.php', {
                     method: 'POST',
                     headers: { 'X-Requested-With': 'XMLHttpRequest' },
                     body: fd
                 });
                 const data = await res.json();
-                if (!data.ok) {
+                if (!data.ok || data.locked) {
                     setMetaStatusBox(statusBox, 'warning', data.message || 'Unable to read NAS file metadata.');
-                    return;
-                }
-                if (data.locked) {
-                    setMetaStatusBox(statusBox, 'warning', data.message);
                     return;
                 }
                 const count = applyMetadataToInputs('ed_', data.metadata || {}, '', false);
                 if (count > 0) {
-                    setMetaStatusBox(statusBox, 'success', 'Loaded ' + count + ' non-empty metadata field(s) from the file. Click "Save Changes" to update the database.');
-                    scheduleDuplicateCheck('ed_');
+                    setMetaStatusBox(statusBox, 'success', 'Loaded ' + count + ' non-empty metadata field(s) directly from the NAS file.');
                 } else {
                     setMetaStatusBox(statusBox, 'info', 'No non-empty embedded tags were found inside this file.');
                 }
             } catch (err) {
-                console.error(err);
                 setMetaStatusBox(statusBox, 'warning', 'Error reading metadata from NAS file.');
             } finally {
                 if (btn) btn.disabled = false;
@@ -1952,10 +1976,6 @@ function renderViewEbookModal(): void {
                             <span id="vw_subject"></span>
                         </div>
                         <div>
-                            <strong style="color: var(--text); font-weight: 600;">Campus:</strong>
-                            <span id="vw_campus"></span>
-                        </div>
-                        <div>
                             <strong style="color: var(--text); font-weight: 600;">Author:</strong>
                             <span id="vw_author"></span>
                         </div>
@@ -1978,10 +1998,6 @@ function renderViewEbookModal(): void {
                         <div>
                             <strong style="color: var(--text); font-weight: 600;">Tags:</strong>
                             <span id="vw_tags"></span>
-                        </div>
-                        <div id="vw_added_row" style="display: none;">
-                            <strong style="color: var(--text); font-weight: 600;">Cataloged:</strong>
-                            <span id="vw_added_info" style="color: var(--text-muted);"></span>
                         </div>
                         <div>
                             <strong style="color: var(--text); font-weight: 600;">File Path (NAS):</strong>
@@ -2008,6 +2024,7 @@ function renderViewEbookModal(): void {
 
     <script>
         let currentViewBook = null;
+        let viewModalLoadToken = 0;
 
         function setViewMetaField(elementId, value, fallbackText) {
             const el = document.getElementById(elementId);
@@ -2031,15 +2048,9 @@ function renderViewEbookModal(): void {
             const coverImg = document.getElementById('vw_cover_img');
             const coverPlaceholder = document.getElementById('vw_cover_placeholder');
             const coverFormat = document.getElementById('vw_cover_format');
-            if (currentViewBook.cover_url) {
-                coverImg.src = currentViewBook.cover_url;
-                coverImg.style.display = 'block';
-                coverPlaceholder.style.display = 'none';
-            } else {
-                coverImg.removeAttribute('src');
-                coverImg.style.display = 'none';
-                coverPlaceholder.style.display = 'flex';
-                coverFormat.textContent = format;
+            if (coverFormat) coverFormat.textContent = format;
+            if (typeof window.renderModalLiveCover === 'function') {
+                window.renderModalLiveCover(currentViewBook.book_code || '', format, coverImg, coverPlaceholder);
             }
 
             document.getElementById('vw_subject_badge').textContent = currentViewBook.subject || 'General';
@@ -2065,12 +2076,13 @@ function renderViewEbookModal(): void {
                 ? (currentViewBook.subject + (currentViewBook.subject_code ? (' (' + currentViewBook.subject_code + ')') : ''))
                 : 'General';
             setViewMetaField('vw_subject', subjDisplay, 'General');
-            setViewMetaField('vw_campus', currentViewBook.campus, 'Main Campus');
             setViewMetaField('vw_author', currentViewBook.author, 'Not specified');
-            setViewMetaField('vw_publisher', currentViewBook.publisher, 'Not specified');
+            const needLiveRead = !!(currentViewBook.book_code && !currentViewBook.description && !currentViewBook.publisher && !currentViewBook.language);
+            setViewMetaField('vw_publisher', currentViewBook.publisher, needLiveRead ? 'Reading from NAS file...' : 'Not specified');
             setViewMetaField('vw_year_ed', currentViewBook.year_published_edition, 'Not specified');
-            setViewMetaField('vw_language', currentViewBook.language, 'Not specified');
+            setViewMetaField('vw_language', currentViewBook.language, needLiveRead ? 'Reading from NAS file...' : 'Not specified');
             setViewMetaField('vw_isbn', currentViewBook.isbn, 'Not specified');
+
             const vwTagsEl = document.getElementById('vw_tags');
             if (vwTagsEl) {
                 vwTagsEl.innerHTML = '';
@@ -2095,24 +2107,33 @@ function renderViewEbookModal(): void {
                     setViewMetaField('vw_tags', '', 'Not specified');
                 }
             }
-            setViewMetaField('vw_description', currentViewBook.description, 'No description provided.');
-
-            const addedParts = [];
-            if (currentViewBook.added_by) addedParts.push('By ' + currentViewBook.added_by);
-            if (currentViewBook.created_at) addedParts.push('on ' + currentViewBook.created_at);
-            const addedRow = document.getElementById('vw_added_row');
-            const addedInfo = document.getElementById('vw_added_info');
-            if (addedParts.length > 0) {
-                addedInfo.textContent = addedParts.join(' ');
-                addedRow.style.display = 'block';
-            } else {
-                addedRow.style.display = 'none';
-            }
+            setViewMetaField('vw_description', currentViewBook.description, needLiveRead ? 'Reading summary from NAS file...' : 'No description provided.');
 
             document.getElementById('vw_file_path').textContent = currentViewBook.file_path || 'Not set';
-            document.getElementById('vw_read_link').href = 'reader.php?ebook_id=' + encodeURIComponent(currentViewBook.ebook_id || '');
+            document.getElementById('vw_read_link').href = 'reader.php?code=' + encodeURIComponent(currentViewBook.book_code || '');
 
             document.getElementById('viewBookModal').classList.add('open');
+
+            if (needLiveRead && typeof fetchSingleNasFileMetadata === 'function') {
+                const myViewToken = ++viewModalLoadToken;
+                const codeForView = currentViewBook.book_code;
+                fetchSingleNasFileMetadata(codeForView).then(function (liveMeta) {
+                    if (viewModalLoadToken !== myViewToken) return;
+                    if (liveMeta) {
+                        currentViewBook.publisher   = liveMeta.publisher || '';
+                        currentViewBook.language    = liveMeta.language || '';
+                        currentViewBook.description = liveMeta.description || '';
+                    }
+                    setViewMetaField('vw_publisher', currentViewBook.publisher, 'Not specified');
+                    setViewMetaField('vw_language', currentViewBook.language, 'Not specified');
+                    setViewMetaField('vw_description', currentViewBook.description, 'No description provided.');
+                }).catch(function () {
+                    if (viewModalLoadToken !== myViewToken) return;
+                    setViewMetaField('vw_publisher', '', 'Not specified');
+                    setViewMetaField('vw_language', '', 'Not specified');
+                    setViewMetaField('vw_description', '', 'No description provided.');
+                });
+            }
         }
 
         function closeViewBookModal() {
@@ -2130,15 +2151,11 @@ function renderViewEbookModal(): void {
 
         document.addEventListener('click', function (e) {
             const viewModal = document.getElementById('viewBookModal');
-            if (viewModal && e.target === viewModal) {
-                closeViewBookModal();
-            }
+            if (viewModal && e.target === viewModal) closeViewBookModal();
         });
 
         document.addEventListener('keydown', function (e) {
-            if (e.key === 'Escape') {
-                closeViewBookModal();
-            }
+            if (e.key === 'Escape') closeViewBookModal();
         });
     </script>
     <?php

@@ -18,30 +18,31 @@ $loanId    = (int) ($_GET['loan_id'] ?? ($_POST['loan_id'] ?? 0));
 
 expireOverdueLoans($pdo);
 
-// Verify active loan ownership
+// Verify active loan ownership via book_code
 $stmt = $pdo->prepare("
     SELECT el.loan_id,
-           el.ebook_id,
+           el.book_code,
            el.borrowed_at,
            el.expires_at,
-           el.status,
-           e.title,
-           e.author,
-           e.file_path,
-           s.subject_name AS subject
+           el.status
     FROM ebook_loans el
-    INNER JOIN ebooks e ON e.ebook_id = el.ebook_id
-    INNER JOIN subjects s ON s.subject_id = e.subject_id
     WHERE el.loan_id = ? AND el.student_id = ?
     LIMIT 1
 ");
 $stmt->execute([$loanId, $studentId]);
-$loan = $stmt->fetch();
+$loanRow = $stmt->fetch();
 
-if (!$loan || $loan['status'] !== 'active' || strtotime($loan['expires_at']) <= time()) {
+if (!$loanRow || $loanRow['status'] !== 'active' || strtotime($loanRow['expires_at']) <= time()) {
     header('Location: loans.php');
     exit;
 }
+
+$nasBook = getNasBookByCode((string) $loanRow['book_code']);
+if (!$nasBook) {
+    header('Location: loans.php');
+    exit;
+}
+$loan = array_merge($nasBook, $loanRow);
 
 // Ensure a `reading_logs` entry exists for this loan_id
 $logStmt = $pdo->prepare("SELECT log_id, last_page FROM reading_logs WHERE loan_id = ? ORDER BY log_id DESC LIMIT 1");
@@ -49,16 +50,16 @@ $logStmt->execute([$loanId]);
 $logRow = $logStmt->fetch();
 
 if (!$logRow) {
-    // Check if the student previously read this book on an earlier loan and carry over the page
+    // Check if the student previously read this book_code on an earlier loan and carry over the page
     $prevPageStmt = $pdo->prepare("
         SELECT rl.last_page
         FROM reading_logs rl
         INNER JOIN ebook_loans el ON el.loan_id = rl.loan_id
-        WHERE el.student_id = ? AND el.ebook_id = ? AND el.loan_id != ?
+        WHERE el.student_id = ? AND el.book_code = ? AND el.loan_id != ?
         ORDER BY rl.last_read_at DESC
         LIMIT 1
     ");
-    $prevPageStmt->execute([$studentId, $loan['ebook_id'], $loanId]);
+    $prevPageStmt->execute([$studentId, $loan['book_code'], $loanId]);
     $startPage = (int) ($prevPageStmt->fetchColumn() ?: 1);
     if ($startPage < 1) {
         $startPage = 1;

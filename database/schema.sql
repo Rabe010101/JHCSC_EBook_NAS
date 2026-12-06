@@ -1,5 +1,5 @@
--- JHCSC E-Book & NAS Library System
--- Database: `nas` (7 Tables)
+-- JHCSC E-Book & NAS Library System (Pure NAS Book Catalog + 5 User/Circulation Tables)
+-- Database: `nas` (5 Tables Only — E-Books & Subjects reside directly on NAS storage)
 
 CREATE DATABASE IF NOT EXISTS `nas`
   DEFAULT CHARACTER SET utf8mb4
@@ -44,65 +44,22 @@ CREATE TABLE librarians (
     created_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 3. Subjects Table (Metadata Registry — No NAS Subfolders)
-CREATE TABLE subjects (
-    subject_id   INT AUTO_INCREMENT PRIMARY KEY,
-    subject_name VARCHAR(100) NOT NULL,
-    subject_code VARCHAR(20) NOT NULL,
-    campus       VARCHAR(100) NOT NULL DEFAULT 'Main Campus',
-    next_seq     INT NOT NULL DEFAULT 1,
-    created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE KEY uq_subject_name_campus (subject_name, campus),
-    UNIQUE KEY uq_subject_code_campus (subject_code, campus)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- 4. E-Books Table
-CREATE TABLE ebooks (
-    ebook_id               INT AUTO_INCREMENT PRIMARY KEY,
-    subject_id             INT NOT NULL,
-    book_code              VARCHAR(50) NOT NULL UNIQUE,
-    librarian_id           INT NOT NULL,
-    title                  VARCHAR(255) NOT NULL,
-    author                 VARCHAR(255) DEFAULT NULL,
-    publisher              VARCHAR(255) DEFAULT NULL,
-    year_published_edition VARCHAR(100) DEFAULT NULL,
-    language               VARCHAR(50) DEFAULT NULL,
-    isbn                   VARCHAR(50) DEFAULT NULL,
-    tags                   VARCHAR(500) DEFAULT NULL,
-    description            TEXT DEFAULT NULL,
-    file_path              VARCHAR(500) NOT NULL,
-    cover_image            VARCHAR(255) DEFAULT NULL,
-    status                 ENUM('active', 'archived') NOT NULL DEFAULT 'active',
-    created_at             DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_ebooks_subject
-        FOREIGN KEY (subject_id) REFERENCES subjects(subject_id)
-        ON UPDATE CASCADE
-        ON DELETE RESTRICT,
-    CONSTRAINT fk_ebooks_librarian
-        FOREIGN KEY (librarian_id) REFERENCES librarians(librarian_id)
-        ON UPDATE CASCADE
-        ON DELETE RESTRICT
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- 5. E-Book Loans Table
+-- 3. E-Book Loans Table (Linked to NAS files via `book_code`, e.g. `DUM-IT100-0001`)
 CREATE TABLE ebook_loans (
     loan_id     INT AUTO_INCREMENT PRIMARY KEY,
     student_id  INT NOT NULL,
-    ebook_id    INT NOT NULL,
+    book_code   VARCHAR(50) NOT NULL,
     borrowed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at  DATETIME NOT NULL,
     status      ENUM('active', 'expired') NOT NULL DEFAULT 'active',
+    INDEX idx_loans_book_code (book_code),
     CONSTRAINT fk_loans_student
         FOREIGN KEY (student_id) REFERENCES students(student_id)
-        ON UPDATE CASCADE
-        ON DELETE RESTRICT,
-    CONSTRAINT fk_loans_ebook
-        FOREIGN KEY (ebook_id) REFERENCES ebooks(ebook_id)
         ON UPDATE CASCADE
         ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 6. Reading Logs Table
+-- 4. Reading Logs Table (Auto-Resume Bookmarks per Loan)
 CREATE TABLE reading_logs (
     log_id       INT AUTO_INCREMENT PRIMARY KEY,
     loan_id      INT NOT NULL,
@@ -114,19 +71,16 @@ CREATE TABLE reading_logs (
         ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 7. Student Favorites Table
+-- 5. Student Favorites Table (Linked to NAS files via `book_code`)
 CREATE TABLE student_favorites (
     favorite_id INT AUTO_INCREMENT PRIMARY KEY,
     student_id  INT NOT NULL,
-    ebook_id    INT NOT NULL,
+    book_code   VARCHAR(50) NOT NULL,
     created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE KEY uq_student_ebook (student_id, ebook_id),
+    UNIQUE KEY uq_student_book_code (student_id, book_code),
+    INDEX idx_fav_book_code (book_code),
     CONSTRAINT fk_fav_student
         FOREIGN KEY (student_id) REFERENCES students(student_id)
-        ON UPDATE CASCADE
-        ON DELETE CASCADE,
-    CONSTRAINT fk_fav_ebook
-        FOREIGN KEY (ebook_id) REFERENCES ebooks(ebook_id)
         ON UPDATE CASCADE
         ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

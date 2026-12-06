@@ -72,7 +72,8 @@ if ($acctCourse !== '') {
         window.__FLASH_TOASTS = <?= json_encode($flashToasts) ?>;
     </script>
     <script src="../assets/js/toast.js?v=1" defer></script>
-    <script src="../assets/js/live-search.js?v=4" defer></script>
+    <script src="../assets/js/live-search.js?v=7" defer></script>
+    <script src="../assets/js/live-cover-renderer.js?v=1" defer></script>
 </head>
 <body>
     <header class="topbar">

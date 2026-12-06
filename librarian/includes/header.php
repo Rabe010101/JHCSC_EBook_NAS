@@ -54,7 +54,8 @@ $libSchoolId = trim((string) ($_SESSION['school_id'] ?? ''));
         window.__FLASH_TOASTS = <?= json_encode($flashToasts) ?>;
     </script>
     <script src="../assets/js/toast.js?v=2" defer></script>
-    <script src="../assets/js/live-search.js?v=6" defer></script>
+    <script src="../assets/js/live-search.js?v=7" defer></script>
+    <script src="../assets/js/live-cover-renderer.js?v=1" defer></script>
 </head>
 <body>
     <header class="topbar">

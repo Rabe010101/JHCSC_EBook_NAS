@@ -1,6 +1,6 @@
 <?php
 /**
- * student/loans.php — My Borrowed Books (`ebook_loans` & `reading_logs`)
+ * student/loans.php — My Borrowed Books (`ebook_loans` & `reading_logs` via `book_code`)
  * Displays active timed digital loans with resume bookmarks, plus expired loan history.
  */
 require_once __DIR__ . '/../config/db.php';
@@ -15,66 +15,82 @@ if (empty($_SESSION['role']) || $_SESSION['role'] !== 'student') {
 $studentId = (int) ($_SESSION['student_id'] ?? 0);
 expireOverdueLoans($pdo);
 
+$hydratedCache = [];
+$resolveBook   = static function (string $code) use (&$hydratedCache): ?array {
+    $norm = strtoupper(trim($code));
+    if ($norm === '') {
+        return null;
+    }
+    if (!array_key_exists($norm, $hydratedCache)) {
+        $hydratedCache[$norm] = getCachedNasBookByCode($norm);
+    }
+    return $hydratedCache[$norm];
+};
+
 // Fetch Active Loans (`status = 'active'` and `expires_at > NOW()`)
 $stmtActive = $pdo->prepare("
     SELECT el.loan_id,
-           el.ebook_id,
+           el.book_code,
            el.borrowed_at,
            el.expires_at,
            el.status AS loan_status,
-           e.*,
-           s.subject_name AS subject,
-           s.campus,
            rl.log_id,
            COALESCE(rl.last_page, 1) AS last_page,
            rl.last_read_at
     FROM ebook_loans el
-    INNER JOIN ebooks e ON e.ebook_id = el.ebook_id
-    INNER JOIN subjects s ON s.subject_id = e.subject_id
     LEFT JOIN reading_logs rl ON rl.loan_id = el.loan_id
     WHERE el.student_id = ? AND el.status = 'active' AND el.expires_at > NOW()
     ORDER BY COALESCE(rl.last_read_at, el.borrowed_at) DESC
 ");
 $stmtActive->execute([$studentId]);
-$activeLoans = $stmtActive->fetchAll();
 
-// Map active loans by ebook_id for modal/card state
+$activeLoans   = [];
 $activeLoanMap = [];
-foreach ($activeLoans as $row) {
-    $row['has_read'] = !empty($row['log_id']);
-    $activeLoanMap[(int) $row['ebook_id']] = $row;
+foreach ($stmtActive->fetchAll() as $row) {
+    $book = $resolveBook((string) $row['book_code']);
+    if (!$book) {
+        continue;
+    }
+    $merged = array_merge($book, $row);
+    $merged['has_read'] = !empty($row['log_id']);
+    $codeKey = strtoupper((string) $book['book_code']);
+    $activeLoans[] = $merged;
+    $activeLoanMap[$codeKey] = $merged;
 }
 
 // Fetch Expired Loan History (`status = 'expired'`)
 $stmtExpired = $pdo->prepare("
     SELECT el.loan_id,
-           el.ebook_id,
+           el.book_code,
            el.borrowed_at,
            el.expires_at,
            el.status AS loan_status,
-           e.*,
-           s.subject_name AS subject,
-           s.campus,
            rl.log_id,
            COALESCE(rl.last_page, 1) AS last_page,
            rl.last_read_at
     FROM ebook_loans el
-    INNER JOIN ebooks e ON e.ebook_id = el.ebook_id
-    INNER JOIN subjects s ON s.subject_id = e.subject_id
     LEFT JOIN reading_logs rl ON rl.loan_id = el.loan_id
     WHERE el.student_id = ? AND el.status = 'expired'
     ORDER BY el.expires_at DESC
     LIMIT 25
 ");
 $stmtExpired->execute([$studentId]);
-$expiredLoans = $stmtExpired->fetchAll();
 
-// Fetch favorites map for this student: ebook_id => true
+$expiredLoans = [];
+foreach ($stmtExpired->fetchAll() as $row) {
+    $book = $resolveBook((string) $row['book_code']);
+    if (!$book) {
+        continue;
+    }
+    $expiredLoans[] = array_merge($book, $row);
+}
+
+// Fetch favorites map for this student: BOOK_CODE => true
 $favMap = [];
-$stmtMyFavs = $pdo->prepare("SELECT ebook_id FROM student_favorites WHERE student_id = ?");
+$stmtMyFavs = $pdo->prepare("SELECT book_code FROM student_favorites WHERE student_id = ?");
 $stmtMyFavs->execute([$studentId]);
-foreach ($stmtMyFavs->fetchAll(PDO::FETCH_COLUMN) as $favEbookId) {
-    $favMap[(int) $favEbookId] = true;
+foreach ($stmtMyFavs->fetchAll(PDO::FETCH_COLUMN) as $favCode) {
+    $favMap[strtoupper((string) $favCode)] = true;
 }
 
 $activeNav = 'loans';
@@ -114,11 +130,11 @@ require_once __DIR__ . '/includes/header.php';
             <div class="ebook-grid" id="student-active-loans-grid">
                 <?php foreach ($activeLoans as $loan): ?>
                     <?php
-                    $ebookId = (int) $loan['ebook_id'];
-                    $activeLn = $activeLoanMap[$ebookId] ?? null;
+                    $codeKey  = strtoupper((string) $loan['book_code']);
+                    $activeLn = $activeLoanMap[$codeKey] ?? null;
                     renderStudentEbookCard($loan, [
                         'active_loan' => $activeLn,
-                        'is_fav'      => isset($favMap[$ebookId]),
+                        'is_fav'      => isset($favMap[$codeKey]),
                     ]);
                     ?>
                 <?php endforeach; ?>
@@ -136,8 +152,8 @@ require_once __DIR__ . '/includes/header.php';
             <div class="ebook-grid" id="student-expired-loans-grid">
                 <?php foreach ($expiredLoans as $loan): ?>
                     <?php
-                    $ebookId  = (int) $loan['ebook_id'];
-                    $activeLn = $activeLoanMap[$ebookId] ?? null;
+                    $codeKey  = strtoupper((string) $loan['book_code']);
+                    $activeLn = $activeLoanMap[$codeKey] ?? null;
                     renderStudentEbookCard($loan, [
                         'active_loan'  => $activeLn,
                         'expired_loan' => $activeLn ? null : [
@@ -145,7 +161,7 @@ require_once __DIR__ . '/includes/header.php';
                             'has_read'   => !empty($loan['log_id']),
                             'last_page'  => (int) ($loan['last_page'] ?? 1),
                         ],
-                        'is_fav'       => isset($favMap[$ebookId]),
+                        'is_fav'       => isset($favMap[$codeKey]),
                     ]);
                     ?>
                 <?php endforeach; ?>
@@ -168,11 +184,13 @@ function switchLoanTab(tab) {
         btnExpired.classList.remove('active');
         panelActive.style.display = '';
         panelExpired.style.display = 'none';
+        if (typeof window.initLiveBookCovers === 'function') window.initLiveBookCovers(panelActive);
     } else {
         btnActive.classList.remove('active');
         btnExpired.classList.add('active');
         panelActive.style.display = 'none';
         panelExpired.style.display = '';
+        if (typeof window.initLiveBookCovers === 'function') window.initLiveBookCovers(panelExpired);
     }
 
     try {

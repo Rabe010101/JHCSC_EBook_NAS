@@ -1,16 +1,17 @@
 <?php
 /**
  * student/includes/book_detail_helper.php — Shared Student Catalog Card & Modal Helpers
- * Used by `student/browse.php` and `student/favorites.php` to avoid duplicating
- * bibliographic formatting, payload serialization, and the Book Details modal/JS.
+ * Used by `student/browse.php`, `student/favorites.php`, and `student/loans.php`.
+ * Operates purely on `book_code` + live embedded file metadata + live Page-1 cover rendering.
  */
+require_once __DIR__ . '/../../includes/nas_helper.php';
 
 /**
  * Build payload array passed to `openBookDetailModal(...)` for an e-book card.
  */
-function buildStudentBookPayload(array $book, string $ext, bool $hasCover, bool $isFav, ?array $activeLn): array {
+function buildStudentBookPayload(array $book, string $ext, bool $isFav, ?array $activeLn): array {
     return [
-        'ebook_id'               => (int) $book['ebook_id'],
+        'book_code'              => (string) ($book['book_code'] ?? ''),
         'title'                  => (string) ($book['title'] ?? ''),
         'author'                 => (string) ($book['author'] ?? ''),
         'publisher'              => (string) ($book['publisher'] ?? ''),
@@ -21,7 +22,6 @@ function buildStudentBookPayload(array $book, string $ext, bool $hasCover, bool 
         'subject'                => (string) ($book['subject'] ?? ''),
         'format'                 => $ext ?: 'PDF',
         'description'            => (string) ($book['description'] ?? ''),
-        'cover_image'            => $hasCover ? ('../' . $book['cover_image']) : '',
         'is_fav'                 => $isFav,
         'is_borrowed'            => !empty($activeLn),
         'has_read'               => !empty($activeLn['has_read']),
@@ -32,10 +32,11 @@ function buildStudentBookPayload(array $book, string $ext, bool $hasCover, bool 
 }
 
 /**
- * Build HTML-escaped searchable text across bibliographic fields for live filtering.
+ * Build HTML-escaped searchable text across Book Code and bibliographic fields.
  */
 function buildStudentBookSearchText(array $book): string {
     $parts = [
+        $book['book_code'] ?? '',
         $book['title'] ?? '',
         $book['author'] ?? '',
         $book['publisher'] ?? '',
@@ -61,34 +62,27 @@ function formatStudentCardMeta(array $book): string {
 
 /**
  * Render a unified student e-book catalog card across Catalog, My Borrowed Books, and Favorites.
- *
- * Options:
- * - `active_loan` (?array): Active loan row (`loan_id`, `expires_at`, `has_read`, `last_page`).
- * - `expired_loan` (?array): Expired loan row (`expires_at`, `has_read`, `last_page`).
- * - `is_fav` (bool): Whether this book is in the student's favorites.
- * - `card_id` (string): Optional DOM `id` attribute (e.g. `fav-card-12`).
- * - `include_search_attrs` (bool): Include `data-search-item`, `data-subject`, `data-search-text`.
  */
 function renderStudentEbookCard(array $book, array $options = []): void {
-    $ebookId            = (int) $book['ebook_id'];
-    $ext                = strtoupper(pathinfo((string) ($book['file_path'] ?? ''), PATHINFO_EXTENSION));
+    $bookCode           = (string) ($book['book_code'] ?? '');
+    $ext                = strtoupper((string) ($book['ext'] ?? pathinfo((string) ($book['file_path'] ?? ''), PATHINFO_EXTENSION)));
     $isFav              = !empty($options['is_fav']);
     $activeLn           = $options['active_loan'] ?? null;
     $expiredLn          = $options['expired_loan'] ?? null;
     $cardId             = trim((string) ($options['card_id'] ?? ''));
     $includeSearchAttrs = !empty($options['include_search_attrs']);
-    $hasCover           = !empty($book['cover_image']) && is_file(__DIR__ . '/../../' . $book['cover_image']);
-    $bookData           = buildStudentBookPayload($book, $ext, $hasCover, $isFav, $activeLn);
-    $encodedBookJson    = htmlspecialchars(json_encode($bookData), ENT_QUOTES, 'UTF-8');
+    $bookData           = buildStudentBookPayload($book, $ext, $isFav, $activeLn);
+    $encodedBookJson    = htmlspecialchars((string) json_encode($bookData), ENT_QUOTES, 'UTF-8');
+    $encodedCodeJson    = htmlspecialchars((string) json_encode($bookCode), ENT_QUOTES, 'UTF-8');
     $subjectLabel       = (string) ($book['subject'] ?? 'General');
     ?>
     <div
         class="ebook-card"
         <?= $cardId !== '' ? 'id="' . htmlspecialchars($cardId, ENT_QUOTES, 'UTF-8') . '"' : '' ?>
         <?= $includeSearchAttrs ? 'data-search-item' : '' ?>
-        data-ebook-id="<?= $ebookId ?>"
+        data-book-code="<?= htmlspecialchars($bookCode, ENT_QUOTES, 'UTF-8') ?>"
         <?= $includeSearchAttrs ? 'data-subject="' . htmlspecialchars($subjectLabel, ENT_QUOTES, 'UTF-8') . '"' : '' ?>
-        data-format="<?= htmlspecialchars(strtolower($ext)) ?>"
+        data-format="<?= htmlspecialchars(strtolower($ext), ENT_QUOTES, 'UTF-8') ?>"
         <?= $includeSearchAttrs ? 'data-search-text="' . buildStudentBookSearchText($book) . '"' : '' ?>
         onclick='openBookDetailModal(<?= $encodedBookJson ?>)'
     >
@@ -96,7 +90,7 @@ function renderStudentEbookCard(array $book, array $options = []): void {
             <button
                 type="button"
                 class="fav-btn <?= $isFav ? 'active' : '' ?>"
-                onclick="event.stopPropagation(); toggleFavorite(<?= $ebookId ?>, this)"
+                onclick='event.stopPropagation(); toggleFavorite(<?= $encodedCodeJson ?>, this)'
                 title="<?= $isFav ? 'Remove from Favorites' : 'Add to Favorites' ?>"
                 aria-label="<?= $isFav ? 'Remove Favorite' : 'Toggle Favorite' ?>"
             >
@@ -105,23 +99,25 @@ function renderStudentEbookCard(array $book, array $options = []): void {
                 </svg>
             </button>
 
-            <?php if ($hasCover): ?>
-                <img src="../<?= htmlspecialchars($book['cover_image']) ?>" alt="<?= htmlspecialchars($book['title']) ?>">
-            <?php else: ?>
-                <div class="ebook-cover-placeholder">
-                    <svg viewBox="0 0 24 24">
-                        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
-                        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
-                    </svg>
-                    <span style="font-size: 0.72rem; font-weight: 700; opacity: 0.85;">JHCSC E-BOOKS</span>
-                </div>
-            <?php endif; ?>
+            <img
+                data-live-cover-code="<?= htmlspecialchars($bookCode, ENT_QUOTES, 'UTF-8') ?>"
+                data-live-cover-ext="<?= htmlspecialchars(strtolower($ext ?: 'pdf'), ENT_QUOTES, 'UTF-8') ?>"
+                alt="<?= htmlspecialchars((string) ($book['title'] ?? ''), ENT_QUOTES, 'UTF-8') ?>"
+                style="display: none;"
+            >
+            <div class="ebook-cover-placeholder" data-cover-placeholder>
+                <svg viewBox="0 0 24 24">
+                    <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+                    <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+                </svg>
+                <span style="font-size: 0.72rem; font-weight: 700; opacity: 0.85;">JHCSC E-BOOKS</span>
+            </div>
         </div>
 
         <div class="ebook-body">
             <div class="ebook-cat" title="<?= htmlspecialchars($subjectLabel) ?>"><?= htmlspecialchars($subjectLabel) ?></div>
-            <h3 class="ebook-title" title="<?= htmlspecialchars($book['title']) ?>">
-                <?= htmlspecialchars($book['title']) ?>
+            <h3 class="ebook-title" title="<?= htmlspecialchars((string) ($book['title'] ?? '')) ?>">
+                <?= htmlspecialchars((string) ($book['title'] ?? '')) ?>
             </h3>
             <div class="ebook-meta">
                 <?= formatStudentCardMeta($book) ?>
@@ -175,10 +171,6 @@ function renderStudentEbookCard(array $book, array $options = []): void {
 
 /**
  * Render the shared Book Details modal and its associated client-side actions.
- *
- * Options:
- * - `defaultIsFav` (bool): Default favorite flag when no card button exists in DOM.
- * - `removeCardOnUnfav` (bool): Remove the card from the grid when unfavorited (favorites page).
  */
 function renderStudentBookDetailModal(array $options = []): void {
     $defaultIsFav      = !empty($options['defaultIsFav']);
@@ -195,7 +187,7 @@ function renderStudentBookDetailModal(array $options = []): void {
         </div>
 
         <div class="book-detail-grid">
-            <!-- Left: Cover -->
+            <!-- Left: Live Page-1 / EPUB Cover -->
             <div class="book-detail-cover">
                 <img id="modalCoverImg" src="" alt="Book Cover" style="display: none;">
                 <div id="modalCoverPlaceholder" class="ebook-cover-placeholder">
@@ -262,7 +254,7 @@ function renderStudentBookDetailModal(array $options = []): void {
                         style="display: none; margin: 0; background: #F0FDF4; border: 1px solid #86EFAC; border-radius: 10px; padding: 0.85rem 0.95rem;"
                     >
                         <input type="hidden" name="action" value="borrow_ebook">
-                        <input type="hidden" name="ebook_id" id="modalBorrowEbookId" value="">
+                        <input type="hidden" name="book_code" id="modalBorrowBookCode" value="">
                         <input type="hidden" name="loan_days" value="7">
 
                         <div style="font-size: 0.82rem; color: #14532D; line-height: 1.45; margin-bottom: 0.75rem; text-align: center;">
@@ -315,8 +307,22 @@ function renderStudentBookDetailModal(array $options = []): void {
 
 <script>
     const REMOVE_CARD_ON_UNFAV = <?= $removeCardOnUnfav ? 'true' : 'false' ?>;
-    let currentModalEbookId = 0;
+    const liveBookDetailMap = new Map();
+    let currentModalBookCode = '';
+    let currentModalDetailToken = 0;
     let currentModalIsFav = <?= $defaultIsFav ? 'true' : 'false' ?>;
+
+    function findStudentCardByCode(bookCode) {
+        const target = String(bookCode || '').trim().toUpperCase();
+        if (!target) return null;
+        const cards = document.querySelectorAll('.ebook-card[data-book-code]');
+        for (let i = 0; i < cards.length; i++) {
+            if ((cards[i].getAttribute('data-book-code') || '').trim().toUpperCase() === target) {
+                return cards[i];
+            }
+        }
+        return null;
+    }
 
     function updateModalFavButton(isFav) {
         const btn = document.getElementById('modalFavBtn');
@@ -363,34 +369,11 @@ function renderStudentBookDetailModal(array $options = []): void {
         if (initBtn) initBtn.style.display = '';
     }
 
-    function openBookDetailModal(data, autoConfirmBorrow) {
-        currentModalEbookId = data.ebook_id || 0;
-        hideBorrowConfirmation();
-
-        const card = document.querySelector(`.ebook-card[data-ebook-id="${currentModalEbookId}"]`);
-        if (card) {
-            const cardFavBtn = card.querySelector('.fav-btn');
-            currentModalIsFav = cardFavBtn ? cardFavBtn.classList.contains('active') : !!data.is_fav;
-        } else {
-            currentModalIsFav = !!data.is_fav;
-        }
-        updateModalFavButton(currentModalIsFav);
-
-        const activeLoanId = card && card.dataset.loanId ? parseInt(card.dataset.loanId, 10) : 0;
-        const effectiveBorrowed = !!data.is_borrowed || activeLoanId > 0;
-        const effectiveLoanId = data.loan_id || activeLoanId;
-        const effectiveRemaining = (card && card.dataset.remainingTime) || data.remaining_time || 'Active';
-
-        document.getElementById('modalSubjectBadge').textContent = data.subject || 'General';
-        const fmtBadge = document.getElementById('modalFormatBadge');
-        if (fmtBadge) fmtBadge.textContent = data.format || 'PDF';
-        document.getElementById('modalBookTitle').textContent = data.title || 'Untitled';
-        document.getElementById('modalBookAuthor').textContent = data.author ? ('Author: ' + data.author) : 'Author: JHCSC Library Resource';
-
-        const hasPub  = setOptionalMetaRow('modalBookPublisherRow', 'modalBookPublisher', data.publisher);
-        const hasYear = setOptionalMetaRow('modalBookYearRow', 'modalBookYear', data.year_published_edition);
-        const hasLang = setOptionalMetaRow('modalBookLanguageRow', 'modalBookLanguage', data.language);
-        const hasIsbn = setOptionalMetaRow('modalBookIsbnRow', 'modalBookIsbn', data.isbn);
+    function populateStudentModalBibliographicFields(meta, isLoadingLive) {
+        const hasPub  = setOptionalMetaRow('modalBookPublisherRow', 'modalBookPublisher', meta.publisher);
+        const hasYear = setOptionalMetaRow('modalBookYearRow', 'modalBookYear', meta.year_published_edition);
+        const hasLang = setOptionalMetaRow('modalBookLanguageRow', 'modalBookLanguage', meta.language);
+        const hasIsbn = setOptionalMetaRow('modalBookIsbnRow', 'modalBookIsbn', meta.isbn);
         const metaList = document.getElementById('modalBookMetaList');
         if (metaList) {
             metaList.style.display = (hasPub || hasYear || hasLang || hasIsbn) ? 'flex' : 'none';
@@ -400,7 +383,7 @@ function renderStudentBookDetailModal(array $options = []): void {
         const tagsRow  = document.getElementById('modalBookTags');
         if (tagsArea && tagsRow) {
             tagsRow.innerHTML = '';
-            const tagItems = String(data.tags || '')
+            const tagItems = String(meta.tags || '')
                 .split(/[,;]+/)
                 .map(function (t) { return t.trim(); })
                 .filter(Boolean);
@@ -418,26 +401,88 @@ function renderStudentBookDetailModal(array $options = []): void {
         }
 
         const descEl = document.getElementById('modalBookDescription');
-        if (data.description && data.description.trim() !== '') {
-            descEl.textContent = data.description;
-            descEl.style.color = 'var(--text)';
-            descEl.style.fontStyle = 'normal';
+        if (descEl) {
+            if (meta.description && meta.description.trim() !== '') {
+                descEl.textContent = meta.description;
+                descEl.style.color = 'var(--text)';
+                descEl.style.fontStyle = 'normal';
+            } else if (isLoadingLive) {
+                descEl.textContent = 'Loading book summary...';
+                descEl.style.color = 'var(--text-muted)';
+                descEl.style.fontStyle = 'italic';
+            } else {
+                descEl.textContent = 'No summary or description provided for this e-book.';
+                descEl.style.color = 'var(--text-muted)';
+                descEl.style.fontStyle = 'italic';
+            }
+        }
+    }
+
+    async function loadLiveStudentBookDetails(bookCode, baseData, token) {
+        const key = String(bookCode || '').toUpperCase();
+        if (!key) return;
+
+        if (liveBookDetailMap.has(key)) {
+            if (currentModalDetailToken === token) {
+                populateStudentModalBibliographicFields(Object.assign({}, baseData, liveBookDetailMap.get(key)), false);
+            }
+            return;
+        }
+
+        try {
+            const res = await fetch('browse.php?ajax=book_detail&code=' + encodeURIComponent(key), {
+                headers: { 'X-Requested-With': 'XMLHttpRequest' }
+            });
+            const json = await res.json();
+            if (json && json.ok && json.book) {
+                liveBookDetailMap.set(key, json.book);
+                if (currentModalDetailToken === token) {
+                    populateStudentModalBibliographicFields(Object.assign({}, baseData, json.book), false);
+                }
+                return;
+            }
+        } catch (err) {}
+
+        if (currentModalDetailToken === token) {
+            populateStudentModalBibliographicFields(baseData, false);
+        }
+    }
+
+    function openBookDetailModal(data, autoConfirmBorrow) {
+        currentModalBookCode = String(data.book_code || '').trim();
+        const myToken = ++currentModalDetailToken;
+        hideBorrowConfirmation();
+
+        const card = findStudentCardByCode(currentModalBookCode);
+        if (card) {
+            const cardFavBtn = card.querySelector('.fav-btn');
+            currentModalIsFav = cardFavBtn ? cardFavBtn.classList.contains('active') : !!data.is_fav;
         } else {
-            descEl.textContent = 'No summary or description provided for this e-book.';
-            descEl.style.color = 'var(--text-muted)';
-            descEl.style.fontStyle = 'italic';
+            currentModalIsFav = !!data.is_fav;
+        }
+        updateModalFavButton(currentModalIsFav);
+
+        const activeLoanId = card && card.dataset.loanId ? parseInt(card.dataset.loanId, 10) : 0;
+        const effectiveBorrowed = !!data.is_borrowed || activeLoanId > 0;
+        const effectiveLoanId = data.loan_id || activeLoanId;
+        const effectiveRemaining = (card && card.dataset.remainingTime) || data.remaining_time || 'Active';
+
+        document.getElementById('modalSubjectBadge').textContent = data.subject || 'General';
+        document.getElementById('modalBookTitle').textContent = data.title || 'Untitled';
+        document.getElementById('modalBookAuthor').textContent = data.author ? ('Author: ' + data.author) : 'Author: JHCSC Library Resource';
+
+        const cachedKey = currentModalBookCode.toUpperCase();
+        const alreadyHasLive = !!(data.description || data.publisher || data.language || liveBookDetailMap.has(cachedKey));
+        const initialMerged = liveBookDetailMap.has(cachedKey) ? Object.assign({}, data, liveBookDetailMap.get(cachedKey)) : data;
+        populateStudentModalBibliographicFields(initialMerged, !alreadyHasLive && !!currentModalBookCode);
+        if (!alreadyHasLive && currentModalBookCode) {
+            loadLiveStudentBookDetails(currentModalBookCode, data, myToken);
         }
 
         const coverImg = document.getElementById('modalCoverImg');
         const placeholder = document.getElementById('modalCoverPlaceholder');
-        if (data.cover_image) {
-            coverImg.src = data.cover_image;
-            coverImg.style.display = 'block';
-            placeholder.style.display = 'none';
-        } else {
-            coverImg.src = '';
-            coverImg.style.display = 'none';
-            placeholder.style.display = 'flex';
+        if (typeof window.renderModalLiveCover === 'function') {
+            window.renderModalLiveCover(currentModalBookCode, data.format || 'PDF', coverImg, placeholder);
         }
 
         const borrowArea = document.getElementById('modalBorrowArea');
@@ -458,7 +503,7 @@ function renderStudentBookDetailModal(array $options = []): void {
         } else {
             borrowArea.style.display = 'block';
             continueArea.style.display = 'none';
-            document.getElementById('modalBorrowEbookId').value = data.ebook_id;
+            document.getElementById('modalBorrowBookCode').value = currentModalBookCode;
             if (autoConfirmBorrow) {
                 showBorrowConfirmation();
             }
@@ -491,15 +536,14 @@ function renderStudentBookDetailModal(array $options = []): void {
         }
     }
 
-    document.addEventListener('keydown', function(e) {
+    document.addEventListener('keydown', function (e) {
         if (e.key === 'Escape') {
             closeBookDetailModal();
         }
     });
 
-    function removeCardFromFavorites(ebookId) {
-        const card = document.getElementById('fav-card-' + ebookId)
-            || document.querySelector(`.ebook-card[data-ebook-id="${ebookId}"]`);
+    function removeCardFromFavorites(bookCode) {
+        const card = document.getElementById('fav-card-' + bookCode) || findStudentCardByCode(bookCode);
         if (!card) return;
         card.style.transition = 'opacity 0.25s ease, transform 0.25s ease';
         card.style.opacity = '0';
@@ -532,10 +576,10 @@ function renderStudentBookDetailModal(array $options = []): void {
         }, 250);
     }
 
-    async function sendFavoriteToggle(ebookId) {
+    async function sendFavoriteToggle(bookCode) {
         const formData = new FormData();
         formData.append('action', 'toggle_favorite');
-        formData.append('ebook_id', ebookId);
+        formData.append('book_code', bookCode);
         const res = await fetch('browse.php', {
             method: 'POST',
             headers: { 'X-Requested-With': 'XMLHttpRequest' },
@@ -545,17 +589,17 @@ function renderStudentBookDetailModal(array $options = []): void {
     }
 
     async function toggleModalFavorite() {
-        if (!currentModalEbookId) return;
+        if (!currentModalBookCode) return;
         const btn = document.getElementById('modalFavBtn');
         if (btn) btn.disabled = true;
 
         try {
-            const data = await sendFavoriteToggle(currentModalEbookId);
+            const data = await sendFavoriteToggle(currentModalBookCode);
             if (data.ok) {
                 currentModalIsFav = !!data.favorited;
                 updateModalFavButton(currentModalIsFav);
 
-                const card = document.querySelector(`.ebook-card[data-ebook-id="${currentModalEbookId}"]`);
+                const card = findStudentCardByCode(currentModalBookCode);
                 if (card) {
                     const cardFavBtn = card.querySelector('.fav-btn');
                     if (cardFavBtn) {
@@ -565,7 +609,7 @@ function renderStudentBookDetailModal(array $options = []): void {
                 }
 
                 if (REMOVE_CARD_ON_UNFAV && !currentModalIsFav) {
-                    removeCardFromFavorites(currentModalEbookId);
+                    removeCardFromFavorites(currentModalBookCode);
                 }
 
                 if (typeof Toast !== 'undefined') {
@@ -583,20 +627,20 @@ function renderStudentBookDetailModal(array $options = []): void {
         }
     }
 
-    async function toggleFavorite(ebookId, btn) {
+    async function toggleFavorite(bookCode, btn) {
         try {
-            const data = await sendFavoriteToggle(ebookId);
+            const data = await sendFavoriteToggle(bookCode);
             if (data.ok) {
                 btn.classList.toggle('active', data.favorited);
                 btn.title = data.favorited ? 'Remove from Favorites' : 'Add to Favorites';
 
-                if (currentModalEbookId === ebookId) {
+                if (currentModalBookCode.toUpperCase() === String(bookCode || '').toUpperCase()) {
                     currentModalIsFav = !!data.favorited;
                     updateModalFavButton(currentModalIsFav);
                 }
 
                 if (REMOVE_CARD_ON_UNFAV && !data.favorited) {
-                    removeCardFromFavorites(ebookId);
+                    removeCardFromFavorites(bookCode);
                 }
 
                 if (typeof Toast !== 'undefined') {
@@ -615,8 +659,8 @@ function renderStudentBookDetailModal(array $options = []): void {
     async function handleBorrowSubmit(e) {
         e.preventDefault();
         const btn = document.getElementById('modalBorrowBtn');
-        const ebookId = document.getElementById('modalBorrowEbookId').value;
-        if (!ebookId) return;
+        const bookCode = document.getElementById('modalBorrowBookCode').value;
+        if (!bookCode) return;
 
         if (btn) {
             btn.disabled = true;
@@ -626,7 +670,7 @@ function renderStudentBookDetailModal(array $options = []): void {
         try {
             const formData = new FormData();
             formData.append('action', 'borrow_ebook');
-            formData.append('ebook_id', ebookId);
+            formData.append('book_code', bookCode);
             formData.append('loan_days', '7');
 
             const res = await fetch('browse.php', {
@@ -651,7 +695,7 @@ function renderStudentBookDetailModal(array $options = []): void {
                     document.getElementById('modalContinueBtn').href = 'reader.php?loan_id=' + encodeURIComponent(data.loan_id);
                 }
 
-                const card = document.querySelector(`.ebook-card[data-ebook-id="${ebookId}"]`);
+                const card = findStudentCardByCode(bookCode);
                 if (card) {
                     const safeTime = String(data.remaining_time || '7d left').replace(/[<>&"]/g, '');
                     const safeLoanId = encodeURIComponent(data.loan_id);

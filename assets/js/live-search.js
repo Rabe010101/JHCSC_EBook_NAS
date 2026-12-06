@@ -282,6 +282,10 @@ document.addEventListener('DOMContentLoaded', function () {
                 }
             }
 
+            if (typeof window.initLiveBookCovers === 'function') {
+                window.initLiveBookCovers(scope);
+            }
+
             if (emptyEl) {
                 const hasEmpty = (totalMatched === 0 && items.length > 0);
                 emptyEl.style.display = hasEmpty ? '' : 'none';
@@ -322,16 +326,16 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     });
 
-    // Global double-click row handler to open e-book in reader
+    // Global double-click row handler to open e-book in reader by book_code
     document.addEventListener('dblclick', function (e) {
-        const row = e.target.closest('tr[data-ebook-id]');
+        const row = e.target.closest('tr[data-book-code], tr[data-ebook-id]');
         if (!row) return;
         if (e.target.closest('button, a, input, select, textarea, form, .modal-card, .modal-backdrop')) {
             return;
         }
-        const ebookId = row.getAttribute('data-ebook-id');
-        if (ebookId) {
-            window.location.href = 'reader.php?ebook_id=' + encodeURIComponent(ebookId);
+        const bookCode = row.getAttribute('data-book-code') || row.getAttribute('data-ebook-id');
+        if (bookCode) {
+            window.location.href = 'reader.php?code=' + encodeURIComponent(bookCode);
         }
     });
 

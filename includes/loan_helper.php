@@ -1,8 +1,16 @@
 <?php
 /**
  * includes/loan_helper.php — Digital Loan Expiration, Borrowing, Bookmarks & Favorites
- * Works with `ebook_loans`, `reading_logs`, and `student_favorites`.
+ * Works with `ebook_loans` (`book_code`), `reading_logs`, and `student_favorites` (`book_code`).
  */
+
+/**
+ * Normalize and sanitize a JHCSC Book Code (e.g. "DUM-IT100-0001").
+ */
+function sanitizeBookCode(string $bookCode): string {
+    $clean = strtoupper(preg_replace('/[^A-Za-z0-9_-]/', '', trim($bookCode)));
+    return substr($clean, 0, 50);
+}
 
 /**
  * Automatically mark any digital loan whose `expires_at` timestamp has passed as 'expired'.
@@ -12,57 +20,65 @@ function expireOverdueLoans(PDO $pdo): void {
 }
 
 /**
- * Borrow an e-book for a given number of days (default: 7 days).
- * If the student already has an active loan for this e-book, returns the existing loan_id.
- * Also initializes a row in `reading_logs` (last_page = 1).
+ * Borrow an e-book by `book_code` for a fixed 7-day window.
+ * If the student already has an active loan for this `book_code`, returns the existing `loan_id`.
  */
-function borrowEbook(PDO $pdo, int $studentId, int $ebookId, int $days = 7): int {
+function borrowEbook(PDO $pdo, int $studentId, string $bookCode, int $days = 7): int {
     expireOverdueLoans($pdo);
+
+    $code = sanitizeBookCode($bookCode);
+    if ($code === '') {
+        throw new InvalidArgumentException('Invalid book code.');
+    }
 
     // Fixed 1-week (7 days) digital borrowing rule
     $days = 7;
 
-    // Check if an active loan already exists for this student + e-book
+    // Check if an active loan already exists for this student + book_code
     $chk = $pdo->prepare("
         SELECT loan_id
         FROM ebook_loans
-        WHERE student_id = ? AND ebook_id = ? AND status = 'active' AND expires_at > NOW()
+        WHERE student_id = ? AND book_code = ? AND status = 'active' AND expires_at > NOW()
         LIMIT 1
     ");
-    $chk->execute([$studentId, $ebookId]);
+    $chk->execute([$studentId, $code]);
     $existingId = $chk->fetchColumn();
     if ($existingId) {
         return (int) $existingId;
     }
 
-    // Insert new timed digital loan
+    // Insert new timed digital loan keyed by book_code
     $ins = $pdo->prepare("
-        INSERT INTO ebook_loans (student_id, ebook_id, borrowed_at, expires_at, status)
+        INSERT INTO ebook_loans (student_id, book_code, borrowed_at, expires_at, status)
         VALUES (?, ?, NOW(), DATE_ADD(NOW(), INTERVAL ? DAY), 'active')
     ");
-    $ins->execute([$studentId, $ebookId, $days]);
-    $newLoanId = (int) $pdo->lastInsertId();
+    $ins->execute([$studentId, $code, $days]);
 
-    return $newLoanId;
+    return (int) $pdo->lastInsertId();
 }
 
 /**
- * Toggle an e-book in `student_favorites`. Returns true if added, false if removed.
+ * Toggle an e-book by `book_code` in `student_favorites`. Returns true if added, false if removed.
  */
-function toggleFavoriteEbook(PDO $pdo, int $studentId, int $ebookId): bool {
-    $chk = $pdo->prepare("SELECT favorite_id FROM student_favorites WHERE student_id = ? AND ebook_id = ? LIMIT 1");
-    $chk->execute([$studentId, $ebookId]);
+function toggleFavoriteEbook(PDO $pdo, int $studentId, string $bookCode): bool {
+    $code = sanitizeBookCode($bookCode);
+    if ($code === '') {
+        return false;
+    }
+
+    $chk = $pdo->prepare("SELECT favorite_id FROM student_favorites WHERE student_id = ? AND book_code = ? LIMIT 1");
+    $chk->execute([$studentId, $code]);
     $favId = $chk->fetchColumn();
 
     if ($favId) {
         $del = $pdo->prepare("DELETE FROM student_favorites WHERE favorite_id = ?");
         $del->execute([(int) $favId]);
         return false;
-    } else {
-        $ins = $pdo->prepare("INSERT INTO student_favorites (student_id, ebook_id, created_at) VALUES (?, ?, NOW())");
-        $ins->execute([$studentId, $ebookId]);
-        return true;
     }
+
+    $ins = $pdo->prepare("INSERT INTO student_favorites (student_id, book_code, created_at) VALUES (?, ?, NOW())");
+    $ins->execute([$studentId, $code]);
+    return true;
 }
 
 /**

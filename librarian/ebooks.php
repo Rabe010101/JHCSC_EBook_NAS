@@ -1,8 +1,8 @@
 <?php
 /**
- * librarian/ebooks.php — E-Book Catalog & Upload Management (`ebooks` table)
- * Allows Librarians to upload new .pdf/.epub files into flat NAS storage,
- * edit e-book metadata (including Subject)/covers, and manage active/archived status.
+ * librarian/ebooks.php — E-Book Catalog & Upload Management (Pure NAS)
+ * Uploads, edits, and archives `.pdf`/`.epub` files directly on `NAS_STORAGE_PATH`
+ * using Book Codes (`[CAMPUS]-[SUBJECT_CODE]-[SEQ]`) and live embedded metadata.
  */
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/nas_helper.php';
@@ -17,7 +17,7 @@ $librarianId = (int) ($_SESSION['librarian_id'] ?? 1);
 $successMsg  = '';
 $errorMsg    = '';
 
-// Fast AJAX endpoints for live automated PDF & EPUB metadata inspection (skip full NAS scan)
+// Fast AJAX endpoints for live automated PDF & EPUB metadata inspection
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $ajaxAction = $_POST['action'] ?? '';
 
@@ -34,20 +34,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
         $payload = buildEbookMetadataPreviewPayload($_FILES['ebook_file']['tmp_name'], $origName, true);
-        if (empty($payload['locked'])) {
-            $candTitle = trim((string) ($payload['metadata']['title'] ?? '')) !== ''
-                ? (string) $payload['metadata']['title']
-                : (string) ($payload['fallback_title'] ?? '');
-            $payload['duplicates'] = findPotentialDuplicateEbooks(
-                $pdo,
-                $candTitle,
-                (string) ($payload['metadata']['author'] ?? ''),
-                (string) ($payload['metadata']['isbn'] ?? ''),
-                $origName
-            );
-        } else {
-            $payload['duplicates'] = [];
-        }
+        $payload['duplicates'] = [];
         echo json_encode($payload);
         exit;
     }
@@ -55,12 +42,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($ajaxAction === 'check_duplicate_ebook') {
         header('Content-Type: application/json; charset=UTF-8');
         $dups = findPotentialDuplicateEbooks(
-            $pdo,
             (string) ($_POST['title'] ?? ''),
             (string) ($_POST['author'] ?? ''),
             (string) ($_POST['isbn'] ?? ''),
             (string) ($_POST['filename'] ?? ''),
-            (int) ($_POST['exclude_ebook_id'] ?? 0)
+            (string) ($_POST['exclude_book_code'] ?? '')
         );
         echo json_encode(['ok' => true, 'duplicates' => $dups]);
         exit;
@@ -68,61 +54,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($ajaxAction === 'read_ebook_file_metadata') {
         header('Content-Type: application/json; charset=UTF-8');
-        $ebookId = (int) ($_POST['ebook_id'] ?? 0);
-        if ($ebookId <= 0) {
-            echo json_encode(['ok' => false, 'message' => 'Invalid e-book ID.']);
-            exit;
-        }
-        $stmt = $pdo->prepare("
-            SELECT *
-            FROM ebooks
-            WHERE ebook_id = ?
-            LIMIT 1
-        ");
-        $stmt->execute([$ebookId]);
-        $row = $stmt->fetch();
-        if (!$row) {
-            echo json_encode(['ok' => false, 'message' => 'E-book record not found.']);
-            exit;
-        }
-        $physPath = resolveEbookPhysicalPath($row['file_path']);
-        if (!is_file($physPath)) {
+        $bookCode = trim((string) ($_POST['book_code'] ?? ''));
+        $entry    = $bookCode !== '' ? findNasBookEntryByCode($bookCode) : null;
+        if (!$entry || !is_file($entry['file_path'])) {
             echo json_encode(['ok' => false, 'message' => 'Physical NAS file not found on disk.']);
             exit;
         }
-        echo json_encode(buildEbookMetadataPreviewPayload($physPath, basename($physPath)));
+        echo json_encode(buildEbookMetadataPreviewPayload($entry['file_path'], $entry['filename']));
         exit;
     }
 }
 
 autoDiscoverNasBooks($pdo, $librarianId);
-
-// Helper to handle optional cover image upload
-function handleCoverUpload(array $fileInput, ?string &$errOut): ?string {
-    if (empty($fileInput['name']) || $fileInput['error'] === UPLOAD_ERR_NO_FILE) {
-        return null;
-    }
-    if ($fileInput['error'] !== UPLOAD_ERR_OK) {
-        $errOut = 'Cover image upload failed (Error code ' . (int) $fileInput['error'] . ').';
-        return null;
-    }
-    $ext = strtolower(pathinfo($fileInput['name'], PATHINFO_EXTENSION));
-    if (!in_array($ext, ['jpg', 'jpeg', 'png', 'webp'], true)) {
-        $errOut = 'Cover image must be a JPG, PNG, or WEBP file.';
-        return null;
-    }
-    $coverDir = __DIR__ . '/../assets/uploads/covers';
-    if (!is_dir($coverDir)) {
-        @mkdir($coverDir, 0777, true);
-    }
-    $fileName = 'cover_' . time() . '_' . bin2hex(random_bytes(4)) . '.' . $ext;
-    $destAbs  = $coverDir . '/' . $fileName;
-    if (!move_uploaded_file($fileInput['tmp_name'], $destAbs)) {
-        $errOut = 'Failed to save uploaded cover image.';
-        return null;
-    }
-    return 'assets/uploads/covers/' . $fileName;
-}
 
 function formatDuplicateReasonLabel(string $reasons): string {
     $parts = array_filter(array_map(static function (string $part): string {
@@ -156,10 +99,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $action = $_POST['action'] ?? '';
 
-    // 1. Upload a new E-Book (.pdf or .epub) into flat NAS storage
+    // 1. Upload a new E-Book (.pdf or .epub) directly into NAS storage with embedded metadata
     if ($action === 'upload_ebook') {
         $title       = mb_substr(trim($_POST['title'] ?? ''), 0, 255);
-        $subjectId   = (int) ($_POST['subject_id'] ?? 0);
+        $rawSubject  = mb_substr(trim(preg_replace('/\s+/', ' ', (string) ($_POST['subject'] ?? ''))), 0, 100);
         $author      = mb_substr(trim($_POST['author'] ?? ''), 0, 255);
         $publisher   = mb_substr(trim($_POST['publisher'] ?? ''), 0, 255);
         $yearEd      = mb_substr(trim($_POST['year_published_edition'] ?? ''), 0, 100);
@@ -168,17 +111,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $tags        = normalizeBookTagsString((string) ($_POST['tags'] ?? ''), 500);
         $description = trim($_POST['description'] ?? '');
 
-        $subjectRow = null;
-        if ($subjectId > 0) {
-            $sLookup = $pdo->prepare("SELECT subject_id, subject_name, subject_code, campus FROM subjects WHERE subject_id = ? LIMIT 1");
-            $sLookup->execute([$subjectId]);
-            $subjectRow = $sLookup->fetch() ?: null;
-        }
-
-        if ($subjectId <= 0 || !$subjectRow) {
-            $errorMsg = 'Please select an established Subject from the list.';
+        if ($rawSubject === '') {
+            $errorMsg = 'Please enter a Subject.';
         } elseif (!empty($_FILES['ebook_file']['error']) && in_array((int) $_FILES['ebook_file']['error'], [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
-            $errorMsg = 'Upload exceeded the server limit (' . ini_get('upload_max_filesize') . '). For very large files, copy the file directly into the NAS storage folder so it auto-imports with metadata.';
+            $errorMsg = 'Upload exceeded the server limit (' . ini_get('upload_max_filesize') . '). For very large files, copy the file directly into the NAS storage folder.';
         } elseif (empty($_FILES['ebook_file']['name']) || $_FILES['ebook_file']['error'] !== UPLOAD_ERR_OK) {
             $errorMsg = 'Please select a valid .pdf or .epub file to upload.';
         } else {
@@ -194,153 +130,100 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $errorMsg = 'Upload rejected ("' . $origName . '"): password-protected e-books are not accepted right now.';
                 } else {
                     $confirmDuplicate = ($_POST['confirm_duplicate'] ?? '0') === '1';
-                    $dups = [];
                     if (!$confirmDuplicate) {
                         $metaInspectedPre = ($_POST['meta_inspected'] ?? '0') === '1';
-                        $preMeta = readEbookMetadata($tmpFile, false, '', $ext);
+                        $preMeta   = readEbookMetadata($tmpFile, false, '', $ext);
                         $dupTitle  = $title !== '' ? $title : ((!$metaInspectedPre && !empty($preMeta['title'])) ? $preMeta['title'] : cleanBookTitleFromFilename($origName));
                         $dupAuthor = ($author !== '' || $metaInspectedPre) ? $author : (string) ($preMeta['author'] ?? '');
                         $dupIsbn   = ($isbn !== '' || $metaInspectedPre) ? $isbn : (string) ($preMeta['isbn'] ?? '');
-                        $dups      = findPotentialDuplicateEbooks($pdo, $dupTitle, $dupAuthor, $dupIsbn, $origName);
-                    }
-
-                    if (!empty($dups)) {
-                        $errorMsg = formatDuplicateCatalogMessage($dups, 'Confirm upload if adding a separate copy is intentional.');
+                        $dups      = findPotentialDuplicateEbooks($dupTitle, $dupAuthor, $dupIsbn, $origName);
+                        if (!empty($dups)) {
+                            $errorMsg = formatDuplicateCatalogMessage($dups, 'Confirm upload if adding a separate copy is intentional.');
+                        }
                     }
                 }
 
                 if ($errorMsg === '') {
-                    $absNasBase = rtrim(str_replace('\\', '/', NAS_STORAGE_PATH), '/');
+                    $absNasBase = getNasBasePath();
                     if (!is_dir($absNasBase)) {
                         @mkdir($absNasBase, 0777, true);
                     }
 
-                    $autoCover         = ($_POST['auto_cover'] ?? '0') === '1';
-                    $coverPath         = handleCoverUpload($_FILES['cover_image'] ?? [], $errorMsg);
-                    $renderedCoverPath = ($errorMsg === '' && $coverPath === null && $autoCover)
-                        ? saveRenderedCoverDataUrl($_POST['rendered_cover_data'] ?? '', 'p1_' . time() . '_' . bin2hex(random_bytes(3)))
-                        : null;
+                    $fullNasFilePath = '';
+                    try {
+                        $resolvedSubj    = resolveSubjectCodeForBook($rawSubject);
+                        $bookCode        = allocateNextSubjectBookCode($resolvedSubj['subject_code']);
+                        $targetFileName  = $bookCode . '.' . $ext;
+                        $fullNasFilePath = $absNasBase . '/' . $targetFileName;
 
-                    if ($errorMsg === '') {
-                        $fullNasFilePath = '';
-                        try {
-                            $pdo->beginTransaction();
-                            $bookCode       = allocateNextSubjectBookCode($pdo, (int) $subjectRow['subject_id']);
-                            $targetFileName = $bookCode . '.' . $ext;
-                            $fullNasFilePath = $absNasBase . '/' . $targetFileName;
-                            if (file_exists($fullNasFilePath)) {
-                                $targetFileName  = $bookCode . '_' . time() . '.' . $ext;
-                                $fullNasFilePath = $absNasBase . '/' . $targetFileName;
-                            }
+                        if (!move_uploaded_file($tmpFile, $fullNasFilePath)) {
+                            $errorMsg = 'Could not save the e-book file to NAS storage.';
+                        } else {
+                            $metaInspected = ($_POST['meta_inspected'] ?? '0') === '1';
+                            $embedded      = readEbookMetadata($fullNasFilePath, false);
 
-                            if (!move_uploaded_file($tmpFile, $fullNasFilePath)) {
-                                $pdo->rollBack();
-                                foreach ([$coverPath, $renderedCoverPath] as $cleanupRel) {
-                                    if ($cleanupRel !== null && is_file(__DIR__ . '/../' . $cleanupRel)) {
-                                        @unlink(__DIR__ . '/../' . $cleanupRel);
-                                    }
-                                }
-                                $errorMsg = 'Could not save the e-book file to NAS storage.';
+                            $finalTitle     = $title !== '' ? $title : ((!$metaInspected && !empty($embedded['title'])) ? $embedded['title'] : cleanBookTitleFromFilename($origName));
+                            $finalSubject   = $resolvedSubj['subject_name'];
+                            $finalAuthor    = ($author !== '' || $metaInspected) ? $author : (string) ($embedded['author'] ?? '');
+                            $finalPublisher = ($publisher !== '' || $metaInspected) ? $publisher : (string) ($embedded['publisher'] ?? '');
+                            $finalYearEd    = ($yearEd !== '' || $metaInspected) ? $yearEd : (string) ($embedded['year_published_edition'] ?? '');
+                            $finalLanguage  = ($language !== '' || $metaInspected) ? $language : (string) ($embedded['language'] ?? '');
+                            $finalIsbn      = ($isbn !== '' || $metaInspected) ? $isbn : (string) ($embedded['isbn'] ?? '');
+                            $finalTags      = ($tags !== '' || $metaInspected) ? $tags : normalizeBookTagsString((string) ($embedded['tags'] ?? ''), 500);
+                            $finalDesc      = ($description !== '' || $metaInspected) ? $description : (string) ($embedded['description'] ?? '');
+
+                            $writeRes = writeEbookMetadata($fullNasFilePath, [
+                                'title'                  => $finalTitle,
+                                'subject'                => $finalSubject,
+                                'author'                 => $finalAuthor,
+                                'publisher'              => $finalPublisher,
+                                'year_published_edition' => $finalYearEd,
+                                'language'               => $finalLanguage,
+                                'isbn'                   => $finalIsbn,
+                                'tags'                   => $finalTags,
+                                'description'            => $finalDesc,
+                            ]);
+
+                            if (!empty($writeRes['locked'])) {
+                                @unlink($fullNasFilePath);
+                                $errorMsg = 'Upload rejected ("' . $origName . '"): ' . ($writeRes['message'] ?? 'password-protected e-books are not accepted right now.');
                             } else {
-                                // Extract embedded cover for EPUBs only when optional auto-cover is checked and no custom/rendered cover exists
-                                $metaInspected         = ($_POST['meta_inspected'] ?? '0') === '1';
-                                $shouldExtractEmbedded = ($coverPath === null && $renderedCoverPath === null && $autoCover);
-                                $embedded = readEbookMetadata($fullNasFilePath, $shouldExtractEmbedded, md5(strtolower($targetFileName)));
-
-                                $finalTitle     = $title !== '' ? $title : ((!$metaInspected && !empty($embedded['title'])) ? $embedded['title'] : cleanBookTitleFromFilename($origName));
-                                $finalSubject   = (string) $subjectRow['subject_name'];
-                                $finalCampus    = (string) $subjectRow['campus'];
-                                $finalAuthor    = ($author !== '' || $metaInspected) ? $author : (string) ($embedded['author'] ?? '');
-                                $finalPublisher = ($publisher !== '' || $metaInspected) ? $publisher : (string) ($embedded['publisher'] ?? '');
-                                $finalYearEd    = ($yearEd !== '' || $metaInspected) ? $yearEd : (string) ($embedded['year_published_edition'] ?? '');
-                                $finalLanguage  = ($language !== '' || $metaInspected) ? $language : (string) ($embedded['language'] ?? '');
-                                $finalIsbn      = ($isbn !== '' || $metaInspected) ? $isbn : (string) ($embedded['isbn'] ?? '');
-                                $finalTags      = ($tags !== '' || $metaInspected) ? $tags : normalizeBookTagsString((string) ($embedded['tags'] ?? ''), 500);
-                                $finalDesc      = ($description !== '' || $metaInspected) ? $description : (string) ($embedded['description'] ?? '');
-                                $finalCover     = $coverPath ?? $renderedCoverPath ?? ($shouldExtractEmbedded ? ($embedded['cover_image'] ?? null) : null);
-
-                                $uploadedCoverAbs = ($coverPath !== null) ? (__DIR__ . '/../' . $coverPath) : null;
-                                $writeRes = writeEbookMetadata($fullNasFilePath, [
+                                // Write-Through update to `cache/metadata_index.json`
+                                upsertNasMetadataCacheEntry($bookCode, $fullNasFilePath, 'active', [
                                     'title'                  => $finalTitle,
                                     'subject'                => $finalSubject,
-                                    'campus'                 => $finalCampus,
                                     'author'                 => $finalAuthor,
-                                    'publisher'              => $finalPublisher,
                                     'year_published_edition' => $finalYearEd,
-                                    'language'               => $finalLanguage,
                                     'isbn'                   => $finalIsbn,
                                     'tags'                   => $finalTags,
-                                    'description'            => $finalDesc,
-                                ], $uploadedCoverAbs);
+                                ]);
 
-                                if (!empty($writeRes['locked'])) {
-                                    @unlink($fullNasFilePath);
-                                    foreach ([$coverPath, $renderedCoverPath] as $cleanupRel) {
-                                        if ($cleanupRel !== null && is_file(__DIR__ . '/../' . $cleanupRel)) {
-                                            @unlink(__DIR__ . '/../' . $cleanupRel);
-                                        }
-                                    }
-                                    $pdo->rollBack();
-                                    $errorMsg = 'Upload rejected ("' . $origName . '"): ' . ($writeRes['message'] ?? 'password-protected e-books are not accepted right now.');
+                                if (empty($writeRes['ok'])) {
+                                    setFlashToast(
+                                        'warning',
+                                        'Saved "' . $finalTitle . '" [' . $bookCode . '] to NAS storage, but embedded metadata could not be updated: ' . ($writeRes['message'] ?? 'Unknown write error.')
+                                    );
                                 } else {
-                                    $ins = $pdo->prepare("
-                                        INSERT INTO ebooks
-                                            (subject_id, book_code, librarian_id, title, author, publisher, year_published_edition, language, isbn, tags, description, file_path, cover_image, status)
-                                        VALUES
-                                            (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
-                                    ");
-                                    $ins->execute([
-                                        (int) $subjectRow['subject_id'],
-                                        $bookCode,
-                                        $librarianId,
-                                        $finalTitle,
-                                        $finalAuthor !== '' ? $finalAuthor : null,
-                                        $finalPublisher !== '' ? $finalPublisher : null,
-                                        $finalYearEd !== '' ? $finalYearEd : null,
-                                        $finalLanguage !== '' ? $finalLanguage : null,
-                                        $finalIsbn !== '' ? $finalIsbn : null,
-                                        $finalTags !== '' ? $finalTags : null,
-                                        $finalDesc !== '' ? $finalDesc : null,
-                                        $fullNasFilePath,
-                                        $finalCover
-                                    ]);
-                                    $pdo->commit();
-
-                                    if (empty($writeRes['ok'])) {
-                                        setFlashToast(
-                                            'warning',
-                                            'Added "' . $finalTitle . '" [' . $bookCode . '] to catalog database, but embedded file metadata could not be updated: ' . ($writeRes['message'] ?? 'Unknown write error.')
-                                        );
-                                    } else {
-                                        $successMsg = 'Added "' . $finalTitle . '" [' . $bookCode . '] (' . $finalSubject . ') to NAS storage as ' . $targetFileName . '.';
-                                    }
+                                    $successMsg = 'Added "' . $finalTitle . '" [' . $bookCode . '] (' . $finalSubject . ') to NAS storage as ' . $targetFileName . '.';
                                 }
                             }
-                        } catch (Throwable $e) {
-                            if ($pdo->inTransaction()) {
-                                $pdo->rollBack();
-                            }
-                            if ($fullNasFilePath !== '' && is_file($fullNasFilePath)) {
-                                @unlink($fullNasFilePath);
-                            }
-                            foreach ([$coverPath, $renderedCoverPath] as $cleanupRel) {
-                                if ($cleanupRel !== null && is_file(__DIR__ . '/../' . $cleanupRel)) {
-                                    @unlink(__DIR__ . '/../' . $cleanupRel);
-                                }
-                            }
-                            $errorMsg = 'Upload failed: ' . $e->getMessage();
                         }
+                    } catch (Throwable $e) {
+                        if ($fullNasFilePath !== '' && is_file($fullNasFilePath)) {
+                            @unlink($fullNasFilePath);
+                        }
+                        $errorMsg = 'Upload failed: ' . $e->getMessage();
                     }
                 }
             }
         }
     }
 
-    // 2. Edit E-Book Metadata (syncs both Database and NAS file)
+    // 2. Edit E-Book Metadata directly inside the NAS file (and rename code if Subject changed)
     elseif ($action === 'edit_ebook') {
-        $ebookId     = (int) ($_POST['ebook_id'] ?? 0);
+        $bookCode    = trim((string) ($_POST['book_code'] ?? ''));
         $title       = mb_substr(trim($_POST['title'] ?? ''), 0, 255);
-        $subjectId   = (int) ($_POST['subject_id'] ?? 0);
+        $rawSubject  = mb_substr(trim(preg_replace('/\s+/', ' ', (string) ($_POST['subject'] ?? ''))), 0, 100);
         $author      = mb_substr(trim($_POST['author'] ?? ''), 0, 255);
         $publisher   = mb_substr(trim($_POST['publisher'] ?? ''), 0, 255);
         $yearEd      = mb_substr(trim($_POST['year_published_edition'] ?? ''), 0, 100);
@@ -349,132 +232,79 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $tags        = normalizeBookTagsString((string) ($_POST['tags'] ?? ''), 500);
         $description = trim($_POST['description'] ?? '');
 
-        $subjectRow = null;
-        if ($subjectId > 0) {
-            $sLookup = $pdo->prepare("SELECT subject_id, subject_name, subject_code, campus FROM subjects WHERE subject_id = ? LIMIT 1");
-            $sLookup->execute([$subjectId]);
-            $subjectRow = $sLookup->fetch() ?: null;
-        }
+        $existingEntry = $bookCode !== '' ? findNasBookEntryByCode($bookCode) : null;
 
-        if ($ebookId <= 0 || $title === '' || !$subjectRow) {
-            $errorMsg = 'Title of Book/Reference and an established Subject are required.';
+        if (!$existingEntry || $title === '' || $rawSubject === '') {
+            $errorMsg = 'Title and Subject are required.';
         } else {
-            $subject = (string) $subjectRow['subject_name'];
-            $campus  = (string) $subjectRow['campus'];
-            $bookStmt = $pdo->prepare("
-                SELECT *
-                FROM ebooks
-                WHERE ebook_id = ?
-                LIMIT 1
-            ");
-            $bookStmt->execute([$ebookId]);
-            $existingBook = $bookStmt->fetch();
-
-            if (!$existingBook) {
-                $errorMsg = 'E-Book record not found.';
+            $physPath = $existingEntry['file_path'];
+            if (!is_file($physPath)) {
+                $errorMsg = 'Physical NAS file not found on disk.';
+            } elseif (isEbookFileLocked($physPath)) {
+                $errorMsg = 'Cannot modify "' . $existingEntry['filename'] . '": password-protected e-books are not accepted right now.';
             } else {
-                $physPath   = resolveEbookPhysicalPath($existingBook['file_path']);
-                $fileOnDisk = is_file($physPath);
+                $resolvedSubj = resolveSubjectCodeForBook($rawSubject);
+                $subject      = $resolvedSubj['subject_name'];
 
-                $confirmDuplicate = ($_POST['confirm_duplicate'] ?? '0') === '1';
-                $dups = $confirmDuplicate ? [] : findPotentialDuplicateEbooks($pdo, $title, $author, $isbn, '', $ebookId);
+                $writeRes = writeEbookMetadata($physPath, [
+                    'title'                  => $title,
+                    'subject'                => $subject,
+                    'author'                 => $author,
+                    'publisher'              => $publisher,
+                    'year_published_edition' => $yearEd,
+                    'language'               => $language,
+                    'isbn'                   => $isbn,
+                    'tags'                   => $tags,
+                    'description'            => $description,
+                ]);
 
-                if ($fileOnDisk && isEbookFileLocked($physPath)) {
-                    $errorMsg = 'Cannot modify "' . $existingBook['title'] . '": password-protected e-books are not accepted right now.';
-                } elseif (!empty($dups)) {
-                    $errorMsg = formatDuplicateCatalogMessage($dups, 'Confirm save if keeping duplicate metadata is intentional.');
+                if (!empty($writeRes['locked']) || empty($writeRes['ok'])) {
+                    $errorMsg = $writeRes['message'] ?? 'Failed writing metadata into NAS file.';
                 } else {
-                    $newCover = handleCoverUpload($_FILES['cover_image'] ?? [], $errorMsg);
-                    if ($errorMsg === '') {
-                        if ($fileOnDisk) {
-                            $newCoverAbs = ($newCover !== null) ? (__DIR__ . '/../' . $newCover) : null;
-                            $writeRes = writeEbookMetadata($physPath, [
-                                'title'                  => $title,
-                                'subject'                => $subject,
-                                'campus'                 => $campus,
-                                'author'                 => $author,
-                                'publisher'              => $publisher,
-                                'year_published_edition' => $yearEd,
-                                'language'               => $language,
-                                'isbn'                   => $isbn,
-                                'tags'                   => $tags,
-                                'description'            => $description,
-                            ], $newCoverAbs);
-
-                            if (!empty($writeRes['locked'])) {
-                                $errorMsg = $writeRes['message'];
-                            } elseif (empty($writeRes['ok'])) {
-                                $errorMsg = $writeRes['message'];
-                            }
-                        }
-
-                        if ($errorMsg === '') {
-                            $subjectChanged = ((int) $existingBook['subject_id'] !== (int) $subjectRow['subject_id']);
-                            $newBookCode    = (string) ($existingBook['book_code'] ?? '');
-                            $newFilePath    = (string) $existingBook['file_path'];
-
-                            try {
-                                $pdo->beginTransaction();
-                                if ($subjectChanged || $newBookCode === '') {
-                                    $newBookCode = allocateNextSubjectBookCode($pdo, (int) $subjectRow['subject_id']);
-                                    if ($fileOnDisk) {
-                                        $oldBase = pathinfo($physPath, PATHINFO_FILENAME);
-                                        $wasCodedOrWeb = ($existingBook['book_code'] === '' || strcasecmp($oldBase, (string) $existingBook['book_code']) === 0);
-                                        if ($wasCodedOrWeb) {
-                                            $newFilePath = renameNasEbookFileToCode($physPath, $newBookCode);
-                                        }
-                                    }
-                                }
-
-                                $coverSql = $newCover !== null ? ', cover_image = ?' : '';
-                                $upd = $pdo->prepare("
-                                    UPDATE ebooks
-                                    SET subject_id = ?, book_code = ?, file_path = ?, title = ?, author = ?, publisher = ?, year_published_edition = ?, language = ?, isbn = ?, tags = ?, description = ?{$coverSql}
-                                    WHERE ebook_id = ?
-                                ");
-                                $updParams = [
-                                    (int) $subjectRow['subject_id'],
-                                    $newBookCode,
-                                    $newFilePath,
-                                    $title,
-                                    $author !== '' ? $author : null,
-                                    $publisher !== '' ? $publisher : null,
-                                    $yearEd !== '' ? $yearEd : null,
-                                    $language !== '' ? $language : null,
-                                    $isbn !== '' ? $isbn : null,
-                                    $tags !== '' ? $tags : null,
-                                    $description !== '' ? $description : null,
-                                ];
-                                if ($newCover !== null) {
-                                    $updParams[] = $newCover;
-                                }
-                                $updParams[] = $ebookId;
-                                $upd->execute($updParams);
-                                $pdo->commit();
-                                $successMsg = $fileOnDisk
-                                    ? ('Updated "' . $title . '" [' . $newBookCode . '] in database and NAS file.')
-                                    : ('Updated database metadata for "' . $title . '" [' . $newBookCode . '] (physical NAS file currently offline/missing).');
-                            } catch (Throwable $e) {
-                                if ($pdo->inTransaction()) {
-                                    $pdo->rollBack();
-                                }
-                                $errorMsg = 'Failed saving e-book changes: ' . $e->getMessage();
-                            }
+                    $finalCode = $existingEntry['book_code'];
+                    $finalPath = $physPath;
+                    if (strcasecmp($existingEntry['subject_code'], $resolvedSubj['subject_code']) !== 0) {
+                        $newCode = allocateNextSubjectBookCode($resolvedSubj['subject_code']);
+                        $newPath = renameNasEbookFileToCode($physPath, $newCode);
+                        if ($newPath !== $physPath) {
+                            syncBookCodeRenameInDb($pdo, $existingEntry['book_code'], $newCode);
+                            $finalCode = $newCode;
+                            $finalPath = $newPath;
                         }
                     }
+
+                    // Write-Through update (and old-code eviction if Subject changed) in `cache/metadata_index.json`
+                    upsertNasMetadataCacheEntry(
+                        $finalCode,
+                        $finalPath,
+                        $existingEntry['status'],
+                        [
+                            'title'                  => $title,
+                            'subject'                => $subject,
+                            'author'                 => $author,
+                            'year_published_edition' => $yearEd,
+                            'isbn'                   => $isbn,
+                            'tags'                   => $tags,
+                        ],
+                        $existingEntry['book_code']
+                    );
+
+                    $successMsg = 'Updated "' . $title . '" [' . $finalCode . '] directly in NAS file and synced cache.';
                 }
             }
         }
     }
 
-    // 3. Quick Toggle Active / Archived Status
+    // 3. Quick Toggle Active / Archived Status (`NAS_STORAGE_PATH/` <-> `NAS_STORAGE_PATH/_archived/`)
     elseif ($action === 'toggle_status') {
-        $ebookId   = (int) ($_POST['ebook_id'] ?? 0);
+        $bookCode  = trim((string) ($_POST['book_code'] ?? ''));
         $newStatus = ($_POST['new_status'] ?? 'active') === 'archived' ? 'archived' : 'active';
-        if ($ebookId > 0) {
-            $upd = $pdo->prepare("UPDATE ebooks SET status = ? WHERE ebook_id = ?");
-            $upd->execute([$newStatus, $ebookId]);
-            $successMsg = 'E-book status updated to ' . ucfirst($newStatus) . '.';
+        if ($bookCode !== '') {
+            if (toggleNasEbookStatus($bookCode, $newStatus)) {
+                $successMsg = 'E-book [' . strtoupper($bookCode) . '] moved to ' . ucfirst($newStatus) . ' on NAS.';
+            } else {
+                $errorMsg = 'Could not update status for ' . strtoupper($bookCode) . ' on NAS storage.';
+            }
         }
     }
 
@@ -488,52 +318,81 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     exit;
 }
 
-// Fetch distinct Subjects, established Subject rows & Campuses for Filters & Modals
-$subjects            = getDistinctBookSubjects($pdo);
-$establishedSubjects = getAllEstablishedSubjects($pdo);
-$campuses            = getJhcscCampuses();
-
-// Filter Parameters (used for initial state; live-search.js filters client-side in real time)
+// Filter & Pagination Parameters
+$currentTab    = ($_GET['tab'] ?? ($_GET['status'] ?? 'active')) === 'archived' ? 'archived' : 'active';
 $searchQuery   = trim($_GET['q'] ?? '');
 $filterSubject = trim($_GET['subject'] ?? ($_GET['cat'] ?? ''));
-$filterCampus  = trim($_GET['campus'] ?? '');
 $filterFormat  = strtolower(trim($_GET['format'] ?? ''));
+$initPage      = max(1, (int) ($_GET['page'] ?? 1));
+$pageSize      = 10;
 
-$stmtEbooks = $pdo->query("
-    SELECT e.*,
-           s.subject_name AS subject,
-           s.subject_code,
-           s.campus,
-           l.first_name AS lib_first,
-           l.last_name AS lib_last
-    FROM ebooks e
-    INNER JOIN subjects s ON s.subject_id = e.subject_id
-    INNER JOIN librarians l ON l.librarian_id = e.librarian_id
-    ORDER BY e.ebook_id DESC
-");
-$ebooks = $stmtEbooks->fetchAll();
+// Query NAS via Single-Source Metadata Cache Engine
+$catalogResult = queryNasCatalog([
+    'status'    => $currentTab,
+    'subject'   => $filterSubject,
+    'format'    => $filterFormat,
+    'q'         => $searchQuery,
+    'page'      => $initPage,
+    'page_size' => $pageSize,
+]);
 
-$ebooksActiveCount = 0;
+// AJAX endpoint (`ebooks.php?ajax=catalog&...`) for real-time Librarian NAS search & pagination
+if (($_GET['ajax'] ?? '') === 'catalog') {
+    ob_start();
+    foreach ($catalogResult['books'] as $book) {
+        $toggleReturnUrl = 'ebooks.php?tab=' . ($book['status'] === 'active' ? 'active' : 'archived')
+            . ($filterSubject !== '' ? '&subject=' . urlencode($filterSubject) : '');
+        renderLibrarianBookTableRow($book, $toggleReturnUrl, true, true);
+    }
+    $rowsHtml = ob_get_clean();
+
+    $totalMatched = (int) $catalogResult['total_matched'];
+    $clampedPage  = (int) $catalogResult['page'];
+    $startIdx     = ($clampedPage - 1) * $pageSize;
+    $endIdx       = min($startIdx + $pageSize, $totalMatched);
+    $countText    = $totalMatched > $pageSize
+        ? (($startIdx + 1) . '–' . $endIdx . ' of ' . $totalMatched)
+        : (string) $totalMatched;
+
+    header('Content-Type: application/json; charset=UTF-8');
+    echo json_encode([
+        'ok'            => true,
+        'html'          => $rowsHtml,
+        'count_text'    => $countText,
+        'total_matched' => $totalMatched,
+        'page'          => $clampedPage,
+        'total_pages'   => (int) $catalogResult['total_pages'],
+        'search_mode'   => $catalogResult['search_mode'],
+        'files_scanned' => (int) $catalogResult['files_scanned'],
+        'elapsed_ms'    => $catalogResult['elapsed_ms'],
+    ]);
+    exit;
+}
+
+// Fast filename-level counts for Active / Archived tabs
+$allNasEntries       = listNasEbookEntries('all');
+$ebooksActiveCount   = 0;
 $ebooksArchivedCount = 0;
-foreach ($ebooks as $b) {
-    if ($b['status'] === 'active') {
+foreach ($allNasEntries as $ne) {
+    if ($ne['status'] === 'active') {
         $ebooksActiveCount++;
     } else {
         $ebooksArchivedCount++;
     }
 }
-$currentTab = ($_GET['tab'] ?? 'active') === 'archived' ? 'archived' : 'active';
-$initPage = max(1, (int) ($_GET['page'] ?? 1));
-$initialTableState = prepareInitialBookTableState(
-    $ebooks,
-    $currentTab,
-    $filterSubject,
-    $filterFormat,
-    $searchQuery,
-    $initPage,
-    10,
-    $filterCampus
-);
+
+$subjects            = getDistinctBookSubjects();
+$establishedSubjects = getAllEstablishedSubjects();
+
+$ebooks       = $catalogResult['books'];
+$totalMatched = (int) $catalogResult['total_matched'];
+$clampedPage  = (int) $catalogResult['page'];
+$totalPages   = (int) $catalogResult['total_pages'];
+$startIdx     = ($clampedPage - 1) * $pageSize;
+$endIdx       = min($startIdx + $pageSize, $totalMatched);
+$countText    = $totalMatched > $pageSize
+    ? (($startIdx + 1) . '–' . $endIdx . ' of ' . $totalMatched)
+    : (string) $totalMatched;
 
 $activeNav = 'ebooks';
 $pageTitle = 'E-Books Catalog Management — JHCSC E-Books';
@@ -549,27 +408,28 @@ require_once __DIR__ . '/includes/header.php';
 
     <div class="card">
         <!-- Active / Archived E-Book Tabs -->
-        <div class="tab-nav">
-            <button type="button" class="tab-nav-btn <?= $currentTab === 'active' ? 'active' : '' ?>" data-status-tab="active">
+        <div class="tab-nav" id="libCatalogTabs">
+            <button type="button" class="tab-nav-btn <?= $currentTab === 'active' ? 'active' : '' ?>" data-lib-tab="active">
                 Active E-Books <span class="tab-pill-count"><?= $ebooksActiveCount ?></span>
             </button>
-            <button type="button" class="tab-nav-btn tab-archived <?= $currentTab === 'archived' ? 'active' : '' ?>" data-status-tab="archived">
+            <button type="button" class="tab-nav-btn tab-archived <?= $currentTab === 'archived' ? 'active' : '' ?>" data-lib-tab="archived">
                 Archived <span class="tab-pill-count"><?= $ebooksArchivedCount ?></span>
             </button>
         </div>
 
-        <!-- Live Search & Filter Bar (Status dropdown replaced by tabs) -->
-        <form method="GET" action="ebooks.php" class="filter-bar ebooks-filter-bar" data-live-filter-form="#ebooks-tbody" data-page-size="10">
-            <input type="hidden" name="status" value="<?= htmlspecialchars($currentTab) ?>">
+        <!-- Two-Speed Pure NAS Search & Filter Bar -->
+        <form method="GET" action="ebooks.php" class="filter-bar ebooks-filter-bar" id="libCatalogFilterForm">
+            <input type="hidden" name="status" id="libFilterStatus" value="<?= htmlspecialchars($currentTab) ?>">
             <input
                 type="text"
                 name="q"
-                placeholder="Search by title, code, subject, tags, campus, author, publisher, year/edition, ISBN, or filename..."
+                id="libFilterQ"
+                placeholder="Search by book code (e.g. DUM-IT100-0001) or title, author, tags, ISBN..."
                 value="<?= htmlspecialchars($searchQuery) ?>"
                 autocomplete="off"
             >
 
-            <select name="subject">
+            <select name="subject" id="libFilterSubject">
                 <option value="">All Subjects</option>
                 <?php foreach ($subjects as $subjOpt): ?>
                     <option value="<?= htmlspecialchars($subjOpt) ?>" <?= strcasecmp($filterSubject, $subjOpt) === 0 ? 'selected' : '' ?>>
@@ -578,16 +438,7 @@ require_once __DIR__ . '/includes/header.php';
                 <?php endforeach; ?>
             </select>
 
-            <select name="campus">
-                <option value="">All Campuses</option>
-                <?php foreach ($campuses as $campOpt): ?>
-                    <option value="<?= htmlspecialchars($campOpt) ?>" <?= strcasecmp($filterCampus, $campOpt) === 0 ? 'selected' : '' ?>>
-                        <?= htmlspecialchars($campOpt) ?>
-                    </option>
-                <?php endforeach; ?>
-            </select>
-
-            <select name="format">
+            <select name="format" id="libFilterFormat">
                 <option value="">All Formats</option>
                 <option value="pdf" <?= $filterFormat === 'pdf' ? 'selected' : '' ?>>PDF Only</option>
                 <option value="epub" <?= $filterFormat === 'epub' ? 'selected' : '' ?>>EPUB Only</option>
@@ -595,19 +446,24 @@ require_once __DIR__ . '/includes/header.php';
         </form>
 
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.85rem; gap: 0.75rem; flex-wrap: wrap;">
-            <div style="font-size: 0.82rem; color: var(--text-muted);">
-                Showing <strong data-search-count><?= htmlspecialchars($initialTableState['count_text']) ?></strong> e-book(s) in catalog
+            <div style="display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap; font-size: 0.82rem; color: var(--text-muted);">
+                <span>Showing <strong id="libCountText"><?= htmlspecialchars($countText) ?></strong> e-book(s) in NAS catalog</span>
+                <span id="libTimingBadge" style="font-size: 0.76rem; color: var(--primary); font-weight: 600;">
+                    <?php if ($searchQuery !== '' || $filterSubject !== '' || $filterFormat !== ''): ?>
+                        <?= 'Metadata cache &bull; ' . number_format((float) $catalogResult['elapsed_ms'], 1) . ' ms' ?>
+                    <?php endif; ?>
+                </span>
             </div>
-            <div data-active-tab-action style="<?= $currentTab === 'archived' ? 'display: none;' : '' ?>">
+            <div id="libUploadActionWrap" style="<?= $currentTab === 'archived' ? 'display: none;' : '' ?>">
                 <button type="button" class="btn btn-green" onclick="document.getElementById('uploadModal').classList.add('open')">
                     + Add New E-book
                 </button>
             </div>
         </div>
 
-        <?php if (empty($ebooks)): ?>
+        <?php if (empty($allNasEntries)): ?>
             <div style="padding: 2.5rem 1rem; text-align: center; color: var(--text-muted);">
-                No e-books found. Click <strong>+ Add New E-book</strong> above to add one.
+                No e-books found on NAS storage. Click <strong>+ Add New E-book</strong> above to upload one.
             </div>
         <?php else: ?>
             <div class="table-wrap">
@@ -617,31 +473,26 @@ require_once __DIR__ . '/includes/header.php';
                             <th class="col-title">Title of Book/Reference &amp; Metadata</th>
                             <th class="col-code">Book Code</th>
                             <th class="col-subject">Subject</th>
-                            <th class="col-campus">Campus</th>
                             <th class="col-format">Format &amp; NAS Status</th>
                             <th class="col-status">Status</th>
                             <th class="col-actions" style="text-align: right;">Actions</th>
                         </tr>
                     </thead>
                     <tbody id="ebooks-tbody">
-                        <tr data-search-empty style="<?= $initialTableState['show_empty'] ? '' : 'display: none;' ?>">
-                            <td colspan="7" style="padding: 2.75rem 1rem; text-align: center; color: var(--text-muted); font-size: 0.9rem;">
-                                <span data-empty-msg data-item-type="e-books"><?= htmlspecialchars($initialTableState['empty_message']) ?></span>
-                            </td>
-                        </tr>
                         <?php foreach ($ebooks as $book): ?>
                             <?php
-                            $isInitiallyVisible = isset($initialTableState['visible_ids'][(int) $book['ebook_id']]);
                             $toggleReturnUrl = 'ebooks.php?tab=' . ($book['status'] === 'active' ? 'active' : 'archived')
-                                . ($filterSubject !== '' ? '&subject=' . urlencode($filterSubject) : '')
-                                . ($filterCampus !== '' ? '&campus=' . urlencode($filterCampus) : '');
-                            renderLibrarianBookTableRow($book, $toggleReturnUrl, $isInitiallyVisible, true);
+                                . ($filterSubject !== '' ? '&subject=' . urlencode($filterSubject) : '');
+                            renderLibrarianBookTableRow($book, $toggleReturnUrl, true, true);
                             ?>
                         <?php endforeach; ?>
                     </tbody>
                 </table>
+                <div id="libEmptyState" style="<?= $totalMatched === 0 ? '' : 'display: none;' ?> padding: 2.5rem 1rem; text-align: center; color: var(--text-muted); font-size: 0.9rem;">
+                    No e-books match your search or filter.
+                </div>
             </div>
-            <div class="pagination-bar" data-pagination style="display: none;"></div>
+            <div class="pagination-bar" id="libPaginationBar"></div>
         <?php endif; ?>
     </div>
 </main>
@@ -649,5 +500,204 @@ require_once __DIR__ . '/includes/header.php';
 <?php renderUploadEbookModal('uploadModal', $establishedSubjects); ?>
 <?php renderViewEbookModal(); ?>
 <?php renderEditEbookModal($establishedSubjects); ?>
+
+<script>
+(function () {
+    const form = document.getElementById('libCatalogFilterForm');
+    const statusEl = document.getElementById('libFilterStatus');
+    const qEl = document.getElementById('libFilterQ');
+    const subjEl = document.getElementById('libFilterSubject');
+    const fmtEl = document.getElementById('libFilterFormat');
+    const tbody = document.getElementById('ebooks-tbody');
+    const emptyEl = document.getElementById('libEmptyState');
+    const countEl = document.getElementById('libCountText');
+    const timingEl = document.getElementById('libTimingBadge');
+    const paginationEl = document.getElementById('libPaginationBar');
+    const uploadWrap = document.getElementById('libUploadActionWrap');
+    const tabBtns = document.querySelectorAll('[data-lib-tab]');
+
+    let currentPage = <?= (int) $clampedPage ?>;
+    let totalPages = <?= (int) $totalPages ?>;
+    let totalMatched = <?= (int) $totalMatched ?>;
+    const pageSize = <?= (int) $pageSize ?>;
+    let debounceTimer = null;
+    let activeAbort = null;
+
+    function buildPageNumbers(current, total) {
+        if (total <= 7) {
+            const arr = [];
+            for (let i = 1; i <= total; i++) arr.push(i);
+            return arr;
+        }
+        const pages = [1];
+        if (current > 3) pages.push('...');
+        const start = Math.max(2, current - 1);
+        const end = Math.min(total - 1, current + 1);
+        for (let i = start; i <= end; i++) pages.push(i);
+        if (current < total - 2) pages.push('...');
+        pages.push(total);
+        return pages;
+    }
+
+    function renderPagination() {
+        if (!paginationEl) return;
+        if (totalMatched <= pageSize) {
+            paginationEl.style.display = 'none';
+            paginationEl.innerHTML = '';
+            return;
+        }
+        paginationEl.style.display = '';
+        paginationEl.innerHTML = '';
+
+        const info = document.createElement('div');
+        info.className = 'pagination-info';
+        info.textContent = 'Page ' + currentPage + ' of ' + totalPages;
+        paginationEl.appendChild(info);
+
+        const controls = document.createElement('div');
+        controls.className = 'pagination-controls';
+
+        const prevBtn = document.createElement('button');
+        prevBtn.type = 'button';
+        prevBtn.className = 'page-btn';
+        prevBtn.innerHTML = '&larr; Prev';
+        prevBtn.disabled = currentPage <= 1;
+        prevBtn.addEventListener('click', function () {
+            if (currentPage > 1) fetchPage(currentPage - 1);
+        });
+        controls.appendChild(prevBtn);
+
+        buildPageNumbers(currentPage, totalPages).forEach(function (p) {
+            if (p === '...') {
+                const dots = document.createElement('span');
+                dots.className = 'page-dots';
+                dots.textContent = '...';
+                controls.appendChild(dots);
+            } else {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'page-btn' + (p === currentPage ? ' active' : '');
+                btn.textContent = String(p);
+                btn.addEventListener('click', function () {
+                    if (currentPage !== p) fetchPage(p);
+                });
+                controls.appendChild(btn);
+            }
+        });
+
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'page-btn';
+        nextBtn.innerHTML = 'Next &rarr;';
+        nextBtn.disabled = currentPage >= totalPages;
+        nextBtn.addEventListener('click', function () {
+            if (currentPage < totalPages) fetchPage(currentPage + 1);
+        });
+        controls.appendChild(nextBtn);
+
+        paginationEl.appendChild(controls);
+    }
+
+    async function fetchPage(targetPage) {
+        if (!tbody) return;
+        if (activeAbort) {
+            try { activeAbort.abort(); } catch (e) {}
+        }
+        activeAbort = new AbortController();
+
+        const stVal = statusEl ? statusEl.value : 'active';
+        const qVal = qEl ? qEl.value.trim() : '';
+        const sVal = subjEl ? subjEl.value.trim() : '';
+        const fVal = fmtEl ? fmtEl.value.trim() : '';
+
+        if (timingEl) {
+            timingEl.textContent = qVal ? 'Searching metadata cache...' : 'Loading catalog...';
+        }
+        tbody.style.opacity = '0.5';
+
+        const params = new URLSearchParams();
+        params.set('ajax', 'catalog');
+        params.set('status', stVal);
+        if (qVal) params.set('q', qVal);
+        if (sVal) params.set('subject', sVal);
+        if (fVal) params.set('format', fVal);
+        if (targetPage > 1) params.set('page', String(targetPage));
+
+        try {
+            const res = await fetch('ebooks.php?' + params.toString(), {
+                signal: activeAbort.signal,
+                headers: { 'X-Requested-With': 'XMLHttpRequest' }
+            });
+            const data = await res.json();
+            if (!data || !data.ok) return;
+
+            currentPage = data.page || 1;
+            totalPages = data.total_pages || 1;
+            totalMatched = data.total_matched || 0;
+
+            tbody.innerHTML = data.html || '';
+            tbody.style.opacity = '1';
+            if (countEl) countEl.textContent = data.count_text || '0';
+            if (emptyEl) emptyEl.style.display = totalMatched === 0 ? '' : 'none';
+
+            if (timingEl) {
+                if (qVal || sVal || fVal) {
+                    timingEl.innerHTML = 'Metadata cache &bull; ' + Number(data.elapsed_ms).toFixed(1) + ' ms';
+                } else {
+                    timingEl.textContent = '';
+                }
+            }
+
+            try {
+                const url = new URL(window.location);
+                url.searchParams.set('tab', stVal);
+                if (qVal) url.searchParams.set('q', qVal); else url.searchParams.delete('q');
+                if (sVal) url.searchParams.set('subject', sVal); else url.searchParams.delete('subject');
+                if (fVal) url.searchParams.set('format', fVal); else url.searchParams.delete('format');
+                if (currentPage > 1) url.searchParams.set('page', String(currentPage)); else url.searchParams.delete('page');
+                window.history.replaceState({}, '', url);
+            } catch (e) {}
+
+            renderPagination();
+            if (typeof window.initLiveBookCovers === 'function') {
+                window.initLiveBookCovers(tbody);
+            }
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            tbody.style.opacity = '1';
+        }
+    }
+
+    tabBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            const tab = btn.getAttribute('data-lib-tab') || 'active';
+            tabBtns.forEach(function (b) { b.classList.remove('active'); });
+            btn.classList.add('active');
+            if (statusEl) statusEl.value = tab;
+            if (uploadWrap) uploadWrap.style.display = tab === 'archived' ? 'none' : '';
+            fetchPage(1);
+        });
+    });
+
+    if (form) {
+        form.addEventListener('submit', function (e) {
+            e.preventDefault();
+            if (debounceTimer) clearTimeout(debounceTimer);
+            fetchPage(1);
+        });
+    }
+    if (qEl) {
+        qEl.addEventListener('input', function () {
+            if (debounceTimer) clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(function () { fetchPage(1); }, 280);
+        });
+    }
+    [subjEl, fmtEl].forEach(function (sel) {
+        if (sel) sel.addEventListener('change', function () { fetchPage(1); });
+    });
+
+    renderPagination();
+})();
+</script>
 </body>
 </html>

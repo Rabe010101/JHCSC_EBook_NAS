@@ -2,7 +2,7 @@
 /**
  * student/stream.php — Protected E-Book File Streamer
  * Streams a .pdf or .epub file from the NAS drive ONLY if the logged-in user
- * holds an active, non-expired digital loan (`ebook_loans`).
+ * holds an active, non-expired digital loan (`ebook_loans.book_code`).
  */
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/loan_helper.php';
@@ -22,22 +22,22 @@ session_write_close();
 expireOverdueLoans($pdo);
 
 $stmt = $pdo->prepare("
-    SELECT el.loan_id, e.file_path, e.title
-    FROM ebook_loans el
-    INNER JOIN ebooks e ON e.ebook_id = el.ebook_id
-    WHERE el.loan_id = ? AND el.student_id = ? AND el.status = 'active' AND el.expires_at > NOW()
+    SELECT loan_id, book_code
+    FROM ebook_loans
+    WHERE loan_id = ? AND student_id = ? AND status = 'active' AND expires_at > NOW()
     LIMIT 1
 ");
 $stmt->execute([$loanId, $studentId]);
 $row = $stmt->fetch();
 
-$filePath = $row ? resolveEbookPhysicalPath($row['file_path']) : '';
+$entry    = $row ? findNasBookEntryByCode((string) $row['book_code']) : null;
+$filePath = $entry ? $entry['file_path'] : '';
 
-if (!$row || empty($filePath) || !is_file($filePath)) {
+if (!$row || !$entry || empty($filePath) || !is_file($filePath)) {
     http_response_code(404);
     exit('E-Book file not found or digital loan has expired.');
 }
-$ext      = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
+$ext      = strtolower($entry['ext']);
 $mime     = ($ext === 'epub') ? 'application/epub+zip' : 'application/pdf';
 $size     = filesize($filePath);
 

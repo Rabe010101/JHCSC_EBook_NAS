@@ -1,7 +1,7 @@
 <?php
 /**
- * librarian/stream.php — Librarian E-Book File Streamer
- * Streams a .pdf or .epub file from the NAS drive for librarian inspection & reading preview.
+ * librarian/stream.php — Librarian E-Book File Streamer (Pure NAS via `code`)
+ * Streams a .pdf or .epub file directly from NAS storage by `book_code`.
  */
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/nas_helper.php';
@@ -11,27 +11,19 @@ if (empty($_SESSION['role']) || $_SESSION['role'] !== 'librarian') {
     exit('Access denied.');
 }
 
-$ebookId = (int) ($_GET['ebook_id'] ?? 0);
+$bookCode = trim((string) ($_GET['code'] ?? ($_GET['book_code'] ?? ($_GET['ebook_id'] ?? ''))));
 
 // Release session lock so streaming never blocks concurrent requests
 session_write_close();
 
-$stmt = $pdo->prepare("
-    SELECT e.ebook_id, e.file_path, e.title
-    FROM ebooks e
-    WHERE e.ebook_id = ?
-    LIMIT 1
-");
-$stmt->execute([$ebookId]);
-$row = $stmt->fetch();
+$entry    = $bookCode !== '' ? findNasBookEntryByCode($bookCode) : null;
+$filePath = $entry ? $entry['file_path'] : '';
 
-$filePath = $row ? resolveEbookPhysicalPath($row['file_path']) : '';
-
-if (!$row || empty($filePath) || !is_file($filePath)) {
+if (!$entry || empty($filePath) || !is_file($filePath)) {
     http_response_code(404);
     exit('E-Book file not found on library NAS storage.');
 }
-$ext      = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
+$ext      = strtolower($entry['ext']);
 $mime     = ($ext === 'epub') ? 'application/epub+zip' : 'application/pdf';
 $size     = filesize($filePath);
 
