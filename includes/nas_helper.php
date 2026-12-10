@@ -38,7 +38,15 @@ function getNasBasePath(): string {
  * Absolute path to the disposable Layer-1 local metadata search cache file.
  */
 function getNasMetadataCacheFilePath(): string {
-    return str_replace('\\', '/', dirname(__DIR__)) . '/cache/metadata_index.json';
+    $baseDir = str_replace('\\', '/', dirname(__DIR__)) . '/cache';
+    $tmFile  = $baseDir . '/.test_mode.json';
+    if (is_file($tmFile)) {
+        $tm = json_decode((string) @file_get_contents($tmFile), true);
+        if (is_array($tm) && !empty($tm['enabled'])) {
+            return $baseDir . '/metadata_index_test.json';
+        }
+    }
+    return $baseDir . '/metadata_index.json';
 }
 
 /**

@@ -33,8 +33,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     if ($action === 'borrow_ebook' && $bookCode !== '') {
+        $isAjaxBorrow = !empty($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest';
+
         if (!findNasBookEntryByCode($bookCode)) {
-            if (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest') {
+            if ($isAjaxBorrow) {
                 header('Content-Type: application/json');
                 echo json_encode(['ok' => false, 'message' => 'E-book not found in the library catalog.']);
                 exit;
@@ -44,9 +46,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
 
-        $loanId = borrowEbook($pdo, $studentId, $bookCode, 7);
+        $loanId = 0;
+        try {
+            $loanId = borrowEbook($pdo, $studentId, $bookCode, 7);
+        } catch (Throwable $e) {
+            $loanId = 0;
+        }
 
-        if (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest') {
+        if ($loanId <= 0) {
+            $busyMsg = 'The server is currently busy. Please try again in a moment.';
+            if ($isAjaxBorrow) {
+                http_response_code(503);
+                header('Content-Type: application/json');
+                echo json_encode([
+                    'ok'        => false,
+                    'retryable' => true,
+                    'message'   => $busyMsg,
+                ]);
+                exit;
+            }
+            setFlashToast('warning', $busyMsg);
+            header('Location: ' . ($_SERVER['HTTP_REFERER'] ?? 'browse.php'));
+            exit;
+        }
+
+        if ($isAjaxBorrow) {
             header('Content-Type: application/json');
             echo json_encode([
                 'ok'             => true,
@@ -249,7 +273,6 @@ require_once __DIR__ . '/includes/header.php';
                         <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
                     </svg>
                     <span class="subject-picker-label" id="subjectPickerLabel"><?= htmlspecialchars($selectedSubjectLabel) ?></span>
-                    <span class="subject-picker-clear" id="subjectPickerClear" title="Show All Subjects" role="button" tabindex="0" aria-label="Clear subject filter">&times;</span>
                     <svg class="subject-picker-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <polyline points="6 9 12 15 18 9"></polyline>
                     </svg>
@@ -282,7 +305,6 @@ require_once __DIR__ . '/includes/header.php';
                             >
                                 <span class="subject-opt-text">All Subjects</span>
                                 <span class="subject-opt-meta">
-                                    <span class="subject-opt-count"><?= $totalCatalog ?></span>
                                     <svg class="subject-opt-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                                         <polyline points="20 6 9 17 4 12"></polyline>
                                     </svg>
@@ -290,9 +312,8 @@ require_once __DIR__ . '/includes/header.php';
                             </button>
                             <?php foreach ($subjects as $subjRow): ?>
                                 <?php
-                                $subjOpt   = (string) ($subjRow['subject_name'] ?? '');
-                                $subjCount = (int) ($subjRow['book_count'] ?? 0);
-                                $isSubSel  = ($filterSubject !== '' && strcasecmp($filterSubject, $subjOpt) === 0);
+                                $subjOpt  = (string) ($subjRow['subject_name'] ?? '');
+                                $isSubSel = ($filterSubject !== '' && strcasecmp($filterSubject, $subjOpt) === 0);
                                 ?>
                                 <button
                                     type="button"
@@ -304,7 +325,6 @@ require_once __DIR__ . '/includes/header.php';
                                 >
                                     <span class="subject-opt-text"><?= htmlspecialchars($subjOpt) ?></span>
                                     <span class="subject-opt-meta">
-                                        <span class="subject-opt-count"><?= $subjCount ?></span>
                                         <svg class="subject-opt-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                                             <polyline points="20 6 9 17 4 12"></polyline>
                                         </svg>
@@ -539,7 +559,6 @@ require_once __DIR__ . '/includes/header.php';
     const picker = document.getElementById('subjectPicker');
     const trigger = document.getElementById('subjectPickerTrigger');
     const labelEl = document.getElementById('subjectPickerLabel');
-    const clearBtn = document.getElementById('subjectPickerClear');
     const backdrop = document.getElementById('subjectPickerBackdrop');
     const closeBtn = document.getElementById('subjectPickerClose');
     const searchInput = document.getElementById('subjectPickerSearch');
@@ -605,20 +624,6 @@ require_once __DIR__ . '/includes/header.php';
     trigger.addEventListener('click', function () {
         if (picker.classList.contains('open')) closePicker(); else openPicker();
     });
-
-    if (clearBtn) {
-        clearBtn.addEventListener('click', function (e) {
-            e.stopPropagation();
-            selectSubject('', 'All Subjects');
-        });
-        clearBtn.addEventListener('keydown', function (e) {
-            if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                e.stopPropagation();
-                selectSubject('', 'All Subjects');
-            }
-        });
-    }
 
     if (closeBtn) closeBtn.addEventListener('click', closePicker);
     if (backdrop) {

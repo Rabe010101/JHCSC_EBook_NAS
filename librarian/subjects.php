@@ -251,7 +251,7 @@ require_once __DIR__ . '/includes/header.php';
                         <tr>
                             <th class="col-title">Title of Book/Reference &amp; Metadata</th>
                             <th class="col-code">Book Code</th>
-                            <th class="col-format">Format &amp; NAS Status</th>
+                            <th class="col-format">Format</th>
                             <th class="col-status">Status</th>
                             <th class="col-actions" style="text-align: right;">Actions</th>
                         </tr>

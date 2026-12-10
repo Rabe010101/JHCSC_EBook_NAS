@@ -2586,6 +2586,23 @@ function buildPdfXmpPacket(array $meta, array $rawInfo, string $producer): strin
 }
 
 /**
+ * Reliable writability check for both local paths and remote Windows SMB/UNC NAS shares.
+ * On Windows PHP, `is_writable()` often returns false on Linux Samba shares due to
+ * Windows ACL/SID mismatch even when the file is actually writable via `fopen(..., 'r+b')`.
+ */
+function isNasFileWritable(string $filePath): bool {
+    if (is_writable($filePath)) {
+        return true;
+    }
+    $fh = @fopen($filePath, 'r+b');
+    if ($fh !== false) {
+        fclose($fh);
+        return true;
+    }
+    return false;
+}
+
+/**
  * Update metadata inside an unlocked or owner-encrypted PDF using a fast, non-destructive ISO 32000 incremental update.
  * Updates `/Info` AND `/Root /Metadata` XMP packet cleanly on classic xref and /Type /XRef PDFs while preserving owner encryption.
  */
@@ -2593,7 +2610,7 @@ function writePdfMetadata(string $filePath, array $meta): array {
     if (!is_file($filePath)) {
         return ['ok' => false, 'locked' => false, 'message' => 'PDF file not found on NAS storage.'];
     }
-    if (!is_writable($filePath)) {
+    if (!isNasFileWritable($filePath)) {
         return ['ok' => false, 'locked' => false, 'message' => 'PDF file on NAS is read-only and cannot be modified.'];
     }
 
@@ -2855,7 +2872,7 @@ function writeEpubMetadata(string $filePath, array $meta, ?string $newCoverAbsPa
     if (isEpubLocked($filePath)) {
         return ['ok' => false, 'locked' => true, 'message' => 'This EPUB requires a password and is not accepted right now.'];
     }
-    if (!is_writable($filePath)) {
+    if (!isNasFileWritable($filePath)) {
         return ['ok' => false, 'locked' => false, 'message' => 'EPUB file on NAS is read-only and cannot be modified.'];
     }
 

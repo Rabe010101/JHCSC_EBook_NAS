@@ -1,4 +1,6 @@
 AGENTS.md
 cache/
+tests/data/
+tests/results/
 *.log
 *.cache

@@ -667,19 +667,32 @@ function renderStudentBookDetailModal(array $options = []): void {
             btn.textContent = 'Borrowing...';
         }
 
+        const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(function () { controller.abort(); }, 15000) : null;
+
         try {
             const formData = new FormData();
             formData.append('action', 'borrow_ebook');
             formData.append('book_code', bookCode);
             formData.append('loan_days', '7');
 
-            const res = await fetch('browse.php', {
+            const fetchOpts = {
                 method: 'POST',
                 headers: { 'X-Requested-With': 'XMLHttpRequest' },
                 body: formData
-            });
-            const data = await res.json();
-            if (data.ok) {
+            };
+            if (controller) fetchOpts.signal = controller.signal;
+
+            const res = await fetch('browse.php', fetchOpts);
+            let data = null;
+            try {
+                data = await res.json();
+            } catch (parseErr) {
+                data = null;
+            }
+
+            const validLoanId = data && data.ok ? parseInt(data.loan_id, 10) : 0;
+            if (res.ok && validLoanId > 0) {
                 if (typeof Toast !== 'undefined') {
                     Toast.success('E-book borrowed successfully! Added to My Borrowed Books.');
                 }
@@ -692,14 +705,14 @@ function renderStudentBookDetailModal(array $options = []): void {
                     document.getElementById('modalRemainingTime').textContent = data.remaining_time || '7d left';
                     document.getElementById('modalLastPageBadge').textContent = 'Not started yet';
                     document.getElementById('modalContinueBtn').innerHTML = 'Read &rarr;';
-                    document.getElementById('modalContinueBtn').href = 'reader.php?loan_id=' + encodeURIComponent(data.loan_id);
+                    document.getElementById('modalContinueBtn').href = 'reader.php?loan_id=' + encodeURIComponent(validLoanId);
                 }
 
                 const card = findStudentCardByCode(bookCode);
                 if (card) {
                     const safeTime = String(data.remaining_time || '7d left').replace(/[<>&"]/g, '');
-                    const safeLoanId = encodeURIComponent(data.loan_id);
-                    card.dataset.loanId = String(data.loan_id || '');
+                    const safeLoanId = encodeURIComponent(validLoanId);
+                    card.dataset.loanId = String(validLoanId);
                     card.dataset.remainingTime = safeTime;
                     const footer = card.querySelector('.ebook-footer');
                     if (footer) {
@@ -715,14 +728,27 @@ function renderStudentBookDetailModal(array $options = []): void {
                     }
                 }
             } else {
+                const errMsg = (data && data.message)
+                    ? data.message
+                    : 'The server is currently busy. Please try again in a moment.';
                 if (typeof Toast !== 'undefined') {
-                    Toast.error(data.message || 'Unable to borrow this e-book.');
+                    Toast.warning ? Toast.warning(errMsg) : Toast.error(errMsg);
+                } else {
+                    alert(errMsg);
                 }
             }
         } catch (err) {
-            console.error(err);
-            document.getElementById('modalBorrowForm').submit();
+            console.error('Borrow request failed:', err);
+            const busyMsg = (err && err.name === 'AbortError')
+                ? 'The request took too long because the server is busy. Please try again in a moment.'
+                : 'The server is currently busy. Please try again in a moment.';
+            if (typeof Toast !== 'undefined') {
+                Toast.warning ? Toast.warning(busyMsg) : Toast.error(busyMsg);
+            } else {
+                alert(busyMsg);
+            }
         } finally {
+            if (timeoutId) clearTimeout(timeoutId);
             if (btn) {
                 btn.disabled = false;
                 btn.textContent = 'Yes';

@@ -50,13 +50,25 @@ function resolvePhysicalNasHost(): string {
     return $cachedIp;
 }
 
+$testModeFile = __DIR__ . '/../cache/.test_mode.json';
+$testModeCfg  = is_file($testModeFile)
+    ? (json_decode((string) @file_get_contents($testModeFile), true) ?: null)
+    : null;
+$isTestMode   = is_array($testModeCfg) && !empty($testModeCfg['enabled']);
+
 $envNasPath = getenv('JHCSC_NAS_STORAGE_PATH');
-define(
-    'NAS_STORAGE_PATH',
-    ($envNasPath !== false && trim($envNasPath) !== '')
-        ? trim($envNasPath)
-        : '//' . resolvePhysicalNasHost() . '/nas_storage'
-);
+if ($envNasPath !== false && trim($envNasPath) !== '') {
+    define('NAS_STORAGE_PATH', trim($envNasPath));
+} elseif ($isTestMode && !empty($testModeCfg['nas_override'])) {
+    define('NAS_STORAGE_PATH', trim((string) $testModeCfg['nas_override']));
+} elseif ($isTestMode && !empty($testModeCfg['nas_path'])) {
+    define('NAS_STORAGE_PATH', trim((string) $testModeCfg['nas_path']));
+} elseif ($isTestMode) {
+    $subDir = trim((string) ($testModeCfg['nas_subdir'] ?? '_load_test'), '/\\');
+    define('NAS_STORAGE_PATH', '//' . resolvePhysicalNasHost() . '/nas_storage' . ($subDir !== '' ? '/' . $subDir : ''));
+} else {
+    define('NAS_STORAGE_PATH', '//' . resolvePhysicalNasHost() . '/nas_storage');
+}
 
 // Optional SMB credentials used when NAS_STORAGE_PATH is a remote Windows share (`//<IP>/<share>/...`)
 define('NAS_SMB_USER', 'nas');
@@ -131,7 +143,12 @@ $envDbUser = getenv('JHCSC_DB_USER');
 $envDbPass = getenv('JHCSC_DB_PASS');
 
 define('DB_HOST', ($envDbHost !== false && $envDbHost !== '') ? $envDbHost : '127.0.0.1');
-define('DB_NAME', ($envDbName !== false && $envDbName !== '') ? $envDbName : 'nas');
+define(
+    'DB_NAME',
+    ($envDbName !== false && $envDbName !== '')
+        ? $envDbName
+        : ($isTestMode && !empty($testModeCfg['db_name']) ? trim((string) $testModeCfg['db_name']) : 'nas')
+);
 define('DB_USER', ($envDbUser !== false && $envDbUser !== '') ? $envDbUser : 'root');
 define('DB_PASS', ($envDbPass !== false) ? $envDbPass : '');
 

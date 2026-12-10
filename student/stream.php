@@ -19,6 +19,11 @@ $loanId    = (int) ($_GET['loan_id'] ?? 0);
 // Release session lock immediately so concurrent AJAX bookmark updates never block
 session_write_close();
 
+if ($loanId <= 0) {
+    http_response_code(400);
+    exit('Invalid or missing loan ID. Please borrow the e-book before opening the reader.');
+}
+
 expireOverdueLoans($pdo);
 
 $stmt = $pdo->prepare("

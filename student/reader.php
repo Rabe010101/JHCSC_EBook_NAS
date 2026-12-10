@@ -16,6 +16,18 @@ if (empty($_SESSION['role']) || $_SESSION['role'] !== 'student') {
 $studentId = (int) ($_SESSION['student_id'] ?? 0);
 $loanId    = (int) ($_GET['loan_id'] ?? ($_POST['loan_id'] ?? 0));
 
+if ($loanId <= 0) {
+    if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'save_page') {
+        http_response_code(400);
+        header('Content-Type: application/json');
+        echo json_encode(['ok' => false, 'message' => 'Missing or invalid loan ID.']);
+        exit;
+    }
+    setFlashToast('warning', 'Unable to open e-book because no active loan was found. Please borrow the book first.');
+    header('Location: loans.php');
+    exit;
+}
+
 expireOverdueLoans($pdo);
 
 // Verify active loan ownership via book_code
@@ -724,45 +736,60 @@ if ($fileExists && $isEpub) {
                 applyCurrentScaleToSlots(pageNum);
             }, 220);
 
-            pdfjsLib.getDocument(pdfUrl).promise.then(function(pdfDoc_) {
-                pdfDoc = pdfDoc_;
-                document.getElementById('page-total').textContent = pdfDoc.numPages;
-
-                if (pageNum > pdfDoc.numPages) {
-                    pageNum = pdfDoc.numPages;
-                    savedPage = pageNum;
+            function loadPdfDocument() {
+                if (!loanId || loanId <= 0) {
+                    if (loadingEl) {
+                        loadingEl.textContent = 'No valid loan ID was found. Please return to your library and borrow the e-book again.';
+                    }
+                    return;
                 }
+                if (loadingEl) {
+                    loadingEl.style.display = '';
+                    loadingEl.textContent = 'Loading e-book...';
+                }
+                pdfjsLib.getDocument(pdfUrl).promise.then(function(pdfDoc_) {
+                    pdfDoc = pdfDoc_;
+                    document.getElementById('page-total').textContent = pdfDoc.numPages;
 
-                return pdfDoc.getPage(1).then(function(firstPage) {
-                    const vp1 = firstPage.getViewport({ scale: 1.0 });
-                    basePageWidth = vp1.width;
-                    basePageHeight = vp1.height;
-                    ReaderHelpers.setZoomOverflowState(stageEl, scale);
-                    const dims = computeEffectiveDimensions(basePageWidth, basePageHeight);
-                    defaultWidth = dims.width;
-                    defaultHeight = dims.height;
+                    if (pageNum > pdfDoc.numPages) {
+                        pageNum = pdfDoc.numPages;
+                        savedPage = pageNum;
+                    }
 
-                    isProgrammaticScroll = true;
-                    buildPageSlots();
-                    if (loadingEl) loadingEl.style.display = 'none';
-                    updateToolbarControls(pageNum);
+                    return pdfDoc.getPage(1).then(function(firstPage) {
+                        const vp1 = firstPage.getViewport({ scale: 1.0 });
+                        basePageWidth = vp1.width;
+                        basePageHeight = vp1.height;
+                        ReaderHelpers.setZoomOverflowState(stageEl, scale);
+                        const dims = computeEffectiveDimensions(basePageWidth, basePageHeight);
+                        defaultWidth = dims.width;
+                        defaultHeight = dims.height;
 
-                    if (pageNum > 1) {
-                        scrollToPage(pageNum, false);
-                    } else {
-                        renderSinglePageSlot(1);
-                        if (pdfDoc.numPages >= 2) renderSinglePageSlot(2);
-                        programmaticUnlockTimer = setTimeout(function() {
-                            programmaticUnlockTimer = null;
-                            isProgrammaticScroll = false;
-                        }, 200);
+                        isProgrammaticScroll = true;
+                        buildPageSlots();
+                        if (loadingEl) loadingEl.style.display = 'none';
+                        updateToolbarControls(pageNum);
+
+                        if (pageNum > 1) {
+                            scrollToPage(pageNum, false);
+                        } else {
+                            renderSinglePageSlot(1);
+                            if (pdfDoc.numPages >= 2) renderSinglePageSlot(2);
+                            programmaticUnlockTimer = setTimeout(function() {
+                                programmaticUnlockTimer = null;
+                                isProgrammaticScroll = false;
+                            }, 200);
+                        }
+                    });
+                }).catch(function(err) {
+                    console.error('PDF stream load failed:', err);
+                    if (loadingEl) {
+                        loadingEl.innerHTML = 'The server is currently busy or this e-book could not be loaded. <button type="button" class="btn btn-sm btn-green" style="margin-left: 0.6rem;" onclick="loadPdfDocument()">Try Again</button>';
                     }
                 });
-            }).catch(function(err) {
-                if (loadingEl) {
-                    loadingEl.textContent = 'Unable to render PDF: ' + err.message;
-                }
-            });
+            }
+
+            loadPdfDocument();
         </script>
     <?php endif; ?>
 </body>

@@ -56,7 +56,7 @@ function buildDateWhere(string $column, string $range): string {
         case '30d':
             return "$column >= DATE_SUB(CURDATE(), INTERVAL 29 DAY)";
         case 'year':
-            return "YEAR($column) = YEAR(CURDATE())";
+            return "$column >= MAKEDATE(YEAR(CURDATE()), 1)";
         case 'all':
         default:
             return '1 = 1';
@@ -74,8 +74,30 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
     $mastersCodes     = getMastersCourseCodes();
 
     $validRanges = ['7d', '30d', 'year', 'all'];
-    $rawRange    = (string) ($rawFilters['range'] ?? 'all');
-    $range       = in_array($rawRange, $validRanges, true) ? $rawRange : 'all';
+    $rawRange    = (string) ($rawFilters['range'] ?? '30d');
+    $range       = in_array($rawRange, $validRanges, true) ? $rawRange : '30d';
+
+    $section = trim((string) ($rawFilters['section'] ?? ''));
+    $diagram = trim((string) ($rawFilters['diagram'] ?? ''));
+    $validDiagrams = [
+        'usage_trend',
+        'peak_hours',
+        'campus_distribution',
+        'gender_distribution',
+        'borrowed_subjects',
+        'student_programs',
+        'student_years',
+        'favorited_subjects',
+    ];
+    if ($diagram !== '' && !in_array($diagram, $validDiagrams, true)) {
+        $diagram = '';
+    }
+    $wantAll          = ($section === '' && $diagram === '');
+    $wantKpis         = $wantAll || ($section === 'kpis');
+    $wantLeaderboards = $wantAll || ($section === 'leaderboards');
+    $wantDiagram      = static function (string $key) use ($wantAll, $diagram): bool {
+        return $wantAll || ($diagram === $key);
+    };
 
     $campus = trim((string) ($rawFilters['campus'] ?? ''));
     if ($campus !== '' && !in_array($campus, $campuses, true)) {
@@ -117,11 +139,16 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
     $loanScopeWhere = $loanDateWhere . $demoWhere;
     $favScopeWhere  = $favDateWhere . $demoWhere;
 
-    // ── A. TOP 4 HEADLINE KPI CARDS (Resolved via Pure NAS book_code) ────────
-    $subjectsMap      = getEstablishedSubjectsMap();
+    // ── A. TOP 4 HEADLINE KPI CARDS (Fast SQL Aggregation + Pure NAS format lookup) ──
+    $needBookMeta = $wantKpis || $wantLeaderboards || $wantDiagram('borrowed_subjects') || $wantDiagram('favorited_subjects');
+    $subjectsMap  = ($wantDiagram('borrowed_subjects') || $wantDiagram('favorited_subjects'))
+        ? getEstablishedSubjectsMap()
+        : [];
     $nasEntriesByCode = [];
-    foreach (listNasEbookEntries('all') as $ne) {
-        $nasEntriesByCode[strtoupper($ne['book_code'])] = $ne;
+    if ($wantKpis) {
+        foreach (listNasEbookEntries('all') as $ne) {
+            $nasEntriesByCode[strtoupper($ne['book_code'])] = $ne;
+        }
     }
     $bookMetaCache = [];
     $getBookMeta   = static function (string $code) use (&$bookMetaCache): ?array {
@@ -135,55 +162,108 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
         return $bookMetaCache[$norm];
     };
 
-    $stmtKpi = $pdo->prepare("
-        SELECT el.loan_id, el.student_id, el.status, el.book_code
-        FROM ebook_loans el
-        INNER JOIN students s ON s.student_id = el.student_id
-        WHERE $loanScopeWhere
-    ");
-    $stmtKpi->execute($demoParams);
-    $totalLoansCount   = 0;
-    $expiredLoansCount = 0;
-    $epubLoansCount    = 0;
-    $pdfLoansCount     = 0;
-    $uniqueReaderSet   = [];
-    foreach ($stmtKpi->fetchAll() as $lRow) {
-        $totalLoansCount++;
-        if (($lRow['status'] ?? '') === 'expired') {
-            $expiredLoansCount++;
-        }
-        $uniqueReaderSet[(int) $lRow['student_id']] = true;
-        $bEntry = $nasEntriesByCode[strtoupper((string) $lRow['book_code'])] ?? null;
-        if ($bEntry && ($bEntry['ext'] ?? '') === 'epub') {
-            $epubLoansCount++;
-        } else {
-            $pdfLoansCount++;
-        }
-    }
-
-    $stmtFavKpi = $pdo->prepare("
-        SELECT COUNT(sf.favorite_id)
-        FROM student_favorites sf
-        INNER JOIN students s ON s.student_id = sf.student_id
-        WHERE $favScopeWhere
-    ");
-    $stmtFavKpi->execute($demoParams);
-    $savedFavoritesCount = (int) $stmtFavKpi->fetchColumn();
-
     $kpis = [
-        'totalBorrows'    => $totalLoansCount,
-        'pdfBorrows'      => $pdfLoansCount,
-        'epubBorrows'     => $epubLoansCount,
-        'expiredLoans'    => $expiredLoansCount,
-        'uniqueBorrowers' => count($uniqueReaderSet),
-        'savedFavorites'  => $savedFavoritesCount,
+        'totalBorrows'    => 0,
+        'pdfBorrows'      => 0,
+        'epubBorrows'     => 0,
+        'expiredLoans'    => 0,
+        'uniqueBorrowers' => 0,
+        'savedFavorites'  => 0,
     ];
+
+    if ($wantKpis) {
+        if ($demoWhere === '') {
+            $stmtKpi = $pdo->prepare("
+                SELECT COUNT(el.loan_id) AS total_borrows,
+                       SUM(CASE WHEN el.status = 'expired' THEN 1 ELSE 0 END) AS expired_loans,
+                       COUNT(DISTINCT el.student_id) AS unique_borrowers
+                FROM ebook_loans el
+                WHERE $loanDateWhere
+            ");
+            $stmtKpi->execute();
+        } else {
+            $stmtKpi = $pdo->prepare("
+                SELECT COUNT(el.loan_id) AS total_borrows,
+                       SUM(CASE WHEN el.status = 'expired' THEN 1 ELSE 0 END) AS expired_loans,
+                       COUNT(DISTINCT el.student_id) AS unique_borrowers
+                FROM ebook_loans el
+                INNER JOIN students s ON s.student_id = el.student_id
+                WHERE $loanScopeWhere
+            ");
+            $stmtKpi->execute($demoParams);
+        }
+        $kpiRow = $stmtKpi->fetch() ?: [];
+
+        $totalLoansCount     = (int) ($kpiRow['total_borrows'] ?? 0);
+        $expiredLoansCount   = (int) ($kpiRow['expired_loans'] ?? 0);
+        $uniqueBorrowersCnt  = (int) ($kpiRow['unique_borrowers'] ?? 0);
+        $epubLoansCount      = 0;
+        $pdfLoansCount       = 0;
+
+        if ($totalLoansCount > 0) {
+            if ($demoWhere === '') {
+                $stmtFmt = $pdo->prepare("
+                    SELECT el.book_code, COUNT(el.loan_id) AS cnt
+                    FROM ebook_loans el
+                    WHERE $loanDateWhere
+                    GROUP BY el.book_code
+                ");
+                $stmtFmt->execute();
+            } else {
+                $stmtFmt = $pdo->prepare("
+                    SELECT el.book_code, COUNT(el.loan_id) AS cnt
+                    FROM ebook_loans el
+                    INNER JOIN students s ON s.student_id = el.student_id
+                    WHERE $loanScopeWhere
+                    GROUP BY el.book_code
+                ");
+                $stmtFmt->execute($demoParams);
+            }
+            foreach ($stmtFmt->fetchAll() as $fmtRow) {
+                $c = (int) ($fmtRow['cnt'] ?? 0);
+                $bEntry = $nasEntriesByCode[strtoupper((string) ($fmtRow['book_code'] ?? ''))] ?? null;
+                if ($bEntry && ($bEntry['ext'] ?? '') === 'epub') {
+                    $epubLoansCount += $c;
+                } else {
+                    $pdfLoansCount += $c;
+                }
+            }
+        }
+
+        if ($demoWhere === '') {
+            $stmtFavKpi = $pdo->prepare("
+                SELECT COUNT(sf.favorite_id)
+                FROM student_favorites sf
+                WHERE $favDateWhere
+            ");
+            $stmtFavKpi->execute();
+        } else {
+            $stmtFavKpi = $pdo->prepare("
+                SELECT COUNT(sf.favorite_id)
+                FROM student_favorites sf
+                INNER JOIN students s ON s.student_id = sf.student_id
+                WHERE $favScopeWhere
+            ");
+            $stmtFavKpi->execute($demoParams);
+        }
+        $savedFavoritesCount = (int) $stmtFavKpi->fetchColumn();
+
+        $kpis = [
+            'totalBorrows'    => $totalLoansCount,
+            'pdfBorrows'      => $pdfLoansCount,
+            'epubBorrows'     => $epubLoansCount,
+            'expiredLoans'    => $expiredLoansCount,
+            'uniqueBorrowers' => $uniqueBorrowersCnt,
+            'savedFavorites'  => $savedFavoritesCount,
+        ];
+    }
 
     // ── DIAGRAM #1: BORROWING USAGE TREND ────────────────────────────────────
     $trendLabels = [];
     $trendData   = [];
     $trendUnique = [];
 
+    if ($wantDiagram('usage_trend')) {
     if ($range === '7d' || $range === '30d') {
         $daysCount = ($range === '7d') ? 7 : 30;
         $dayMap    = [];
@@ -277,8 +357,14 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
             $trendUnique[] = $vals['uniq'];
         }
     }
+    }
 
     // ── DIAGRAM #2: PEAK BORROWING HOURS (General Range OR Specific Date) ────
+    $hourLabels = [];
+    $hourData   = [];
+    $hourUnique = [];
+
+    if ($wantDiagram('peak_hours')) {
     $hourBuckets = [];
     for ($h = 6; $h <= 21; $h++) {
         $hourBuckets[$h] = ['cnt' => 0, 'uniq' => 0];
@@ -312,16 +398,20 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
     }
     ksort($hourBuckets);
 
-    $hourLabels = [];
-    $hourData   = [];
-    $hourUnique = [];
     foreach ($hourBuckets as $h => $vals) {
         $hourLabels[] = date('g A', mktime($h, 0, 0));
         $hourData[]   = $vals['cnt'];
         $hourUnique[] = $vals['uniq'];
     }
+    }
 
     // ── DIAGRAM #3: CAMPUS BORROWING DISTRIBUTION (All 4 Campuses) ───────────
+    $campusLabels      = [];
+    $campusShortLabels = [];
+    $campusData        = [];
+    $campusUnique      = [];
+
+    if ($wantDiagram('campus_distribution')) {
     $campusMap = [];
     foreach ($campuses as $cName) {
         $campusMap[$cName] = ['cnt' => 0, 'uniq' => 0];
@@ -345,18 +435,20 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
         }
     }
 
-    $campusLabels      = [];
-    $campusShortLabels = [];
-    $campusData        = [];
-    $campusUnique      = [];
     foreach ($campusMap as $cName => $vals) {
         $campusLabels[]      = $cName;
         $campusShortLabels[] = ($cName === 'Canuto MS Enerio Campus') ? 'CMSE Campus' : $cName;
         $campusData[]        = $vals['cnt'];
         $campusUnique[]      = $vals['uniq'];
     }
+    }
 
     // ── DIAGRAM #4: SEX DISTRIBUTION (GAD) ───────────────────────────────────
+    $genderLabels = ['Male', 'Female'];
+    $genderData   = [0, 0];
+    $genderUnique = [0, 0];
+
+    if ($wantDiagram('gender_distribution')) {
     $genderMap = [
         'Male'   => ['cnt' => 0, 'uniq' => 0],
         'Female' => ['cnt' => 0, 'uniq' => 0],
@@ -383,10 +475,18 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
     $genderLabels = ['Male', 'Female'];
     $genderData   = [$genderMap['Male']['cnt'], $genderMap['Female']['cnt']];
     $genderUnique = [$genderMap['Male']['uniq'], $genderMap['Female']['uniq']];
+    }
 
     // ── DIAGRAM #5: MOST BORROWED SUBJECTS (Resolved via single-source metadata cache) ───
-    $allSubjects = getDistinctBookSubjects($pdo, true);
+    $allSubjects = ($wantDiagram('borrowed_subjects') || $wantDiagram('favorited_subjects'))
+        ? getDistinctBookSubjects($pdo, true)
+        : [];
 
+    $borrowedSubjectLabels    = [];
+    $borrowedSubjectData      = [];
+    $borrowedSubjectTableRows = [];
+
+    if ($wantDiagram('borrowed_subjects')) {
     $subjectLoanMap = [];
     foreach ($allSubjects as $subjName) {
         $subjKey = mb_strtolower(trim((string) $subjName), 'UTF-8');
@@ -446,8 +546,14 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
     $borrowedSubjectLabels    = array_column($subjectChartSlice, 'name');
     $borrowedSubjectData      = array_column($subjectChartSlice, 'cnt');
     $borrowedSubjectTableRows = $subjectLoanList;
+    }
 
     // ── DIAGRAM #6: BORROWER ACADEMIC PROGRAMS (With 2-Year Master's Rule) ───
+    $courseLabels = [];
+    $courseData   = [];
+    $courseRows   = [];
+
+    if ($wantDiagram('student_programs')) {
     $scopedCoursesMap = ($campus !== '' && isset($campusCoursesMap[$campus]))
         ? $campusCoursesMap[$campus]
         : $allCoursesMap;
@@ -521,8 +627,15 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
     $courseLabels   = array_column($progChartSlice, 'code');
     $courseData     = array_column($progChartSlice, 'cnt');
     $courseRows     = array_merge($progRegularRows, $progNaRows);
+    }
 
     // ── DIAGRAM #7: BORROWER YEAR LEVEL DISTRIBUTION (With 2-Year Rule) ──────
+    $isMastersSelected = ($program !== '' && in_array($program, $mastersCodes, true));
+    $yearLabels        = [];
+    $yearData          = [];
+    $yearRows          = [];
+
+    if ($wantDiagram('student_years')) {
     $yearMap = [
         1 => ['label' => '1st Year', 'cnt' => 0, 'uniq' => 0],
         2 => ['label' => '2nd Year', 'cnt' => 0, 'uniq' => 0],
@@ -548,11 +661,6 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
         }
     }
 
-    $isMastersSelected = ($program !== '' && in_array($program, $mastersCodes, true));
-    $yearLabels        = [];
-    $yearData          = [];
-    $yearRows          = [];
-
     foreach ($yearMap as $yrNum => $yInfo) {
         $naForMasters = ($isMastersSelected && $yrNum > 2);
         $yearRows[]   = [
@@ -567,8 +675,14 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
             $yearData[]   = $yInfo['cnt'];
         }
     }
+    }
 
     // ── DIAGRAM #8: MOST FAVORITED SUBJECTS (Resolved via single-source metadata cache) ──
+    $favoritedSubjectLabels    = [];
+    $favoritedSubjectData      = [];
+    $favoritedSubjectTableRows = [];
+
+    if ($wantDiagram('favorited_subjects')) {
     $subjectFavMap = [];
     foreach ($allSubjects as $subjName) {
         $subjKey = mb_strtolower(trim((string) $subjName), 'UTF-8');
@@ -628,8 +742,14 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
     $favoritedSubjectLabels    = array_column($favChartSlice, 'name');
     $favoritedSubjectData      = array_column($favChartSlice, 'cnt');
     $favoritedSubjectTableRows = $subjectFavList;
+    }
 
-    // ── BOTTOM LEADERBOARDS (A: Top Borrowed, B: Most Favorited, C: Top Readers) ──
+    // ── LEADERBOARDS (A: Top Borrowed, B: Most Favorited, C: Top Readers) ────
+    $topBorrowed   = [];
+    $mostFavorited = [];
+    $topReaders    = [];
+
+    if ($wantLeaderboards) {
     $stmtTopBorrowed = $pdo->prepare("
         SELECT el.book_code,
                COUNT(el.loan_id) AS borrow_count,
@@ -725,6 +845,7 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
             'latest_title' => $latestTitle,
         ];
     }
+    }
 
     return [
         'status'              => 'success',
@@ -774,13 +895,22 @@ function computeAnalyticsPayload(PDO $pdo, array $rawFilters): array {
 // 2. Handle JSON AJAX Endpoint (`loans.php?ajax=analytics`)
 if (($_GET['ajax'] ?? '') === 'analytics') {
     header('Content-Type: application/json; charset=UTF-8');
-    echo json_encode(computeAnalyticsPayload($pdo, $_GET));
+    try {
+        echo json_encode(computeAnalyticsPayload($pdo, $_GET));
+    } catch (Throwable $e) {
+        http_response_code(503);
+        echo json_encode([
+            'status'  => 'error',
+            'message' => 'The server is currently busy. Please try again in a moment.',
+        ]);
+    }
     exit;
 }
 
-// 3. Initial Filters & 3-Part Context-Aware CSV Export
-$mainTab       = ($_GET['tab'] ?? 'analytics') === 'log' ? 'log' : 'analytics';
-$range         = in_array($_GET['range'] ?? 'all', $validRanges, true) ? ($_GET['range'] ?? 'all') : 'all';
+// 3. Initial Filters & Context-Aware CSV Export
+$rawTab  = (string) ($_GET['tab'] ?? 'analytics');
+$mainTab = in_array($rawTab, ['analytics', 'leaderboards', 'log'], true) ? $rawTab : 'analytics';
+$range   = in_array($_GET['range'] ?? '30d', $validRanges, true) ? ($_GET['range'] ?? '30d') : '30d';
 $campusFilter  = trim($_GET['campus_filter'] ?? ($_GET['campus'] ?? ''));
 if ($campusFilter !== '' && !in_array($campusFilter, $campuses, true)) {
     $campusFilter = '';
@@ -943,7 +1073,7 @@ function writeDiagramCsvSection($out, string $diagramKey, array $data): void {
 }
 
 $exportMode = $_GET['export'] ?? '';
-if (in_array($exportMode, ['csv', 'diagram_csv', 'loans_csv'], true)) {
+if (in_array($exportMode, ['csv', 'diagram_csv', 'leaderboards_csv', 'loans_csv'], true)) {
     $diagramTitles = [
         'usage_trend'          => '#1 Borrowing Usage Trend',
         'peak_hours'           => '#2 Peak Borrowing Hours',
@@ -961,7 +1091,7 @@ if (in_array($exportMode, ['csv', 'diagram_csv', 'loans_csv'], true)) {
         if (!isset($diagramTitles[$diagramKey])) {
             $diagramKey = 'usage_trend';
         }
-        $payload  = computeAnalyticsPayload($pdo, $_GET);
+        $payload  = computeAnalyticsPayload($pdo, array_merge($_GET, ['diagram' => $diagramKey]));
         $fl       = $payload['filters'];
         $filename = 'jhcsc_ebooks_' . $diagramKey . '_' . date('Y-m-d') . '.csv';
 
@@ -1036,6 +1166,85 @@ if (in_array($exportMode, ['csv', 'diagram_csv', 'loans_csv'], true)) {
         }
 
         // Section C: All 3 Bottom Leaderboards
+        fputcsv($out, ['=== LEADERBOARD A: TOP BORROWED E-BOOKS ===']);
+        fputcsv($out, ['Rank', 'E-Book Title', 'Author', 'Subject', 'Format', 'Unique Readers', 'Total Borrows']);
+        if (empty($lbs['topBorrowed'])) {
+            fputcsv($out, ['—', 'No borrowing records for this period', '', '', '', 0, 0]);
+        } else {
+            foreach ($lbs['topBorrowed'] as $idx => $r) {
+                fputcsv($out, [
+                    $idx + 1,
+                    $r['title'],
+                    $r['author'] ?? '—',
+                    $r['subject'],
+                    $r['format_type'],
+                    (int) $r['unique_readers'],
+                    (int) $r['borrow_count'],
+                ]);
+            }
+        }
+        fputcsv($out, []);
+
+        fputcsv($out, ['=== LEADERBOARD B: MOST FAVORITED E-BOOKS ===']);
+        fputcsv($out, ['Rank', 'E-Book Title', 'Author', 'Subject', 'Format', 'Unique Students', 'Saved Favorites']);
+        if (empty($lbs['mostFavorited'])) {
+            fputcsv($out, ['—', 'No favorited e-books for this period', '', '', '', 0, 0]);
+        } else {
+            foreach ($lbs['mostFavorited'] as $idx => $r) {
+                fputcsv($out, [
+                    $idx + 1,
+                    $r['title'],
+                    $r['author'] ?? '—',
+                    $r['subject'],
+                    $r['format_type'],
+                    (int) $r['unique_students'],
+                    (int) $r['fav_count'],
+                ]);
+            }
+        }
+        fputcsv($out, []);
+
+        fputcsv($out, ['=== LEADERBOARD C: TOP STUDENT BORROWERS ===']);
+        fputcsv($out, ['Rank', 'Student ID', 'Student Name', 'Gender', 'Campus', 'Program', 'Year Level', 'Total Borrows', 'Latest Borrowed E-Book']);
+        if (empty($lbs['topReaders'])) {
+            fputcsv($out, ['—', '—', 'No student borrowing activity for this period', '', '', '', '', 0, '—']);
+        } else {
+            foreach ($lbs['topReaders'] as $idx => $r) {
+                fputcsv($out, [
+                    $idx + 1,
+                    $r['school_id'],
+                    $r['name'],
+                    $r['gender'],
+                    $r['campus'],
+                    $r['course'],
+                    'Year ' . (int) $r['year_level'],
+                    (int) $r['borrow_count'],
+                    $r['latest_title'],
+                ]);
+            }
+        }
+
+        fclose($out);
+        exit;
+    }
+
+    // PART 2B: Leaderboards Only CSV (`?export=leaderboards_csv&range=...`)
+    if ($exportMode === 'leaderboards_csv') {
+        $payload  = computeAnalyticsPayload($pdo, ['range' => $range, 'section' => 'leaderboards']);
+        $lbs      = $payload['leaderboards'];
+        $filename = 'jhcsc_ebooks_leaderboards_' . $range . '_' . date('Y-m-d') . '.csv';
+
+        header('Content-Type: text/csv; charset=UTF-8');
+        header('Content-Disposition: attachment; filename="' . $filename . '"');
+        echo "\xEF\xBB\xBF";
+
+        $out = fopen('php://output', 'w');
+        fputcsv($out, ['JHCSC E-BOOKS — Library Leaderboards Report']);
+        fputcsv($out, ['Date Filter', $rangeLabels[$range] ?? 'Last 30 Days']);
+        fputcsv($out, ['Scope', 'All 4 Official JHCSC Campuses']);
+        fputcsv($out, ['Generated At', date('F j, Y g:i A')]);
+        fputcsv($out, []);
+
         fputcsv($out, ['=== LEADERBOARD A: TOP BORROWED E-BOOKS ===']);
         fputcsv($out, ['Rank', 'E-Book Title', 'Author', 'Subject', 'Format', 'Unique Readers', 'Total Borrows']);
         if (empty($lbs['topBorrowed'])) {
@@ -1195,13 +1404,18 @@ if (in_array($exportMode, ['csv', 'diagram_csv', 'loans_csv'], true)) {
     exit;
 }
 
-// 4. Compute Initial Analytics Payload for Server-Side First Paint (System-Wide by Date Range)
-$initialAnalytics = computeAnalyticsPayload($pdo, [
-    'range' => $range,
-]);
-$kpis = $initialAnalytics['kpis'];
+// 4. On-Demand Initial Payload (Zero heavy analytics queries on default Analytics icon-card tab!)
+$initialLeaderboards = null;
+$kpis                = null;
+if ($mainTab === 'leaderboards') {
+    $lbInit              = computeAnalyticsPayload($pdo, ['range' => $range, 'section' => 'leaderboards']);
+    $initialLeaderboards = $lbInit['leaderboards'];
+} elseif ($mainTab === 'log') {
+    $kpiInit = computeAnalyticsPayload($pdo, ['range' => 'all', 'section' => 'kpis']);
+    $kpis    = $kpiInit['kpis'];
+}
 
-// 5. Operational Loans Log Query (Tab 2)
+// 5. Operational Loans Log Query (Tab 3 — indexed fast reverse scan LIMIT 1000)
 $searchQuery  = trim($_GET['q'] ?? '');
 $filterCampus = trim($_GET['campus'] ?? '');
 $filterCourse = trim($_GET['course'] ?? '');
@@ -1246,12 +1460,7 @@ foreach ($rawLoans as $rlRow) {
 }
 
 $totalLoansLogCount  = count($loans);
-$activeLoansLogCount = 0;
-foreach ($loans as $ln) {
-    if ($ln['status'] === 'active') {
-        $activeLoansLogCount++;
-    }
-}
+$activeLoansLogCount = (int) $pdo->query("SELECT COUNT(*) FROM ebook_loans WHERE status = 'active'")->fetchColumn();
 
 $activeNav = 'loans';
 $pageTitle = 'Loans & Analytics — JHCSC E-Books';
@@ -1276,7 +1485,7 @@ require_once __DIR__ . '/includes/header.php';
         </div>
     </div>
 
-    <!-- Top-Level 2-Tab Navigation: Analytics Overview vs Operational Loans Log -->
+    <!-- Top-Level 3-Tab Navigation: Analytics & Reports, Leaderboards, Loans Log -->
     <div class="tab-nav no-print" id="mainTabNav" style="margin-bottom: 1.25rem;">
         <button
             type="button"
@@ -1290,6 +1499,23 @@ require_once __DIR__ . '/includes/header.php';
                 <line x1="6" y1="20" x2="6" y2="14"></line>
             </svg>
             <span>Analytics &amp; Reports</span>
+        </button>
+
+        <button
+            type="button"
+            class="tab-nav-btn <?= $mainTab === 'leaderboards' ? 'active' : '' ?>"
+            id="tabBtnLeaderboards"
+            onclick="switchMainTab('leaderboards')"
+        >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"></path>
+                <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"></path>
+                <path d="M4 22h16"></path>
+                <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"></path>
+                <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"></path>
+                <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"></path>
+            </svg>
+            <span>Leaderboards</span>
         </button>
 
         <button
@@ -1310,258 +1536,154 @@ require_once __DIR__ . '/includes/header.php';
     </div>
 
     <!-- ═══════════════════════════════════════════════════════════════════════
-         TAB 1: ANALYTICS & REPORTS (GALLERY VIEW + DEDICATED DETAIL VIEW)
+         TAB 1: ANALYTICS & REPORTS (ON-DEMAND ICON CARDS + DEDICATED DETAIL VIEW)
          ═══════════════════════════════════════════════════════════════════════ -->
     <section id="panelAnalytics" style="<?= $mainTab === 'analytics' ? '' : 'display: none;' ?>">
 
-        <!-- ── MAIN GALLERY VIEW (#galleryView) ────────────────────────────── -->
+        <!-- ── ON-DEMAND REPORT ICON NAVIGATION GALLERY (#galleryView) ──────── -->
         <div id="galleryView">
-            <!-- Global Date Range Filter + Export Toolbar -->
-            <div class="analytics-toolbar no-print">
-                <div class="analytics-filters-group">
-                    <div class="range-pills" role="group" aria-label="Timeframe filter">
-                        <?php foreach ($rangeLabels as $rKey => $rLabel): ?>
-                            <?php $shortLbl = ($rKey === 'year') ? 'This Year' : $rLabel; ?>
-                            <button
-                                type="button"
-                                class="range-pill <?= $range === $rKey ? 'active' : '' ?>"
-                                data-range-pill="<?= htmlspecialchars($rKey) ?>"
-                                onclick="onGalleryRangeSelect('<?= htmlspecialchars($rKey) ?>')"
-                            >
-                                <?= htmlspecialchars($shortLbl) ?>
-                            </button>
-                        <?php endforeach; ?>
-                    </div>
-                </div>
-
-                <div class="analytics-actions-group">
-                    <a
-                        id="exportCsvBtn"
-                        href="loans.php?export=csv&amp;range=<?= urlencode($range) ?>"
-                        class="btn btn-sm btn-secondary"
-                        title="Download circulation data for selected date range as Excel-ready CSV"
-                    >
-                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                            <polyline points="7 10 12 15 17 10"></polyline>
-                            <line x1="12" y1="15" x2="12" y2="3"></line>
-                        </svg>
-                        Export CSV
-                    </a>
-
-                    <button type="button" class="btn btn-sm btn-green" onclick="triggerPrintReport()">
-                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <polyline points="6 9 6 2 18 2 18 9"></polyline>
-                            <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path>
-                            <rect x="6" y="14" width="12" height="8"></rect>
-                        </svg>
-                        Print Report
-                    </button>
-                </div>
-            </div>
-
-            <!-- Tier 1: 4 Headline KPI Cards (Circulation & Engagement only — no overlap with Main Dashboard) -->
-            <div class="stats-grid" style="margin-top: 0;">
-                <div class="stat-card stat-card-green">
-                    <div class="stat-card-inner">
-                        <div>
-                            <div class="stat-label">Total Borrows</div>
-                            <div class="stat-value" id="kpiTotalBorrowsVal"><?= (int) $kpis['totalBorrows'] ?></div>
-                            <div class="stat-sub" id="kpiTotalBorrowsSub"><?= (int) $kpis['pdfBorrows'] ?> PDF &bull; <?= (int) $kpis['epubBorrows'] ?> EPUB</div>
-                        </div>
-                        <div class="stat-icon-box stat-icon-green" title="Total Digital Borrows">
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
-                                <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
-                            </svg>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="stat-card stat-card-amber">
-                    <div class="stat-card-inner">
-                        <div>
-                            <div class="stat-label">Expired Loans</div>
-                            <div class="stat-value" id="kpiExpiredLoansVal"><?= (int) $kpis['expiredLoans'] ?></div>
-                            <div class="stat-sub" id="kpiExpiredLoansSub">Completed loan window<?= (int) $kpis['expiredLoans'] === 1 ? '' : 's' ?></div>
-                        </div>
-                        <div class="stat-icon-box stat-icon-amber" title="Expired Digital Loans">
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <circle cx="12" cy="12" r="10"></circle>
-                                <polyline points="12 6 12 12 16 14"></polyline>
-                            </svg>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="stat-card stat-card-blue">
-                    <div class="stat-card-inner">
-                        <div>
-                            <div class="stat-label">Unique Borrowers</div>
-                            <div class="stat-value" id="kpiUniqueBorrowersVal"><?= (int) $kpis['uniqueBorrowers'] ?></div>
-                            <div class="stat-sub" id="kpiUniqueBorrowersSub">Distinct student<?= (int) $kpis['uniqueBorrowers'] === 1 ? '' : 's' ?></div>
-                        </div>
-                        <div class="stat-icon-box stat-icon-blue" title="Unique Student Borrowers">
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
-                                <circle cx="9" cy="7" r="4"></circle>
-                                <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
-                                <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
-                            </svg>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="stat-card stat-card-purple">
-                    <div class="stat-card-inner">
-                        <div>
-                            <div class="stat-label">Saved Favorites</div>
-                            <div class="stat-value" id="kpiSavedFavoritesVal"><?= (int) $kpis['savedFavorites'] ?></div>
-                            <div class="stat-sub" id="kpiSavedFavoritesSub">Wishlist save<?= (int) $kpis['savedFavorites'] === 1 ? '' : 's' ?></div>
-                        </div>
-                        <div class="stat-icon-box stat-icon-purple" title="Saved Student Favorites">
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
-                            </svg>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Tier 2: 8 Diagram Preview Cards Gallery (2-Column Grid) -->
-            <div class="diagram-gallery">
+            <div class="diagram-gallery diagram-icon-gallery">
                 <!-- Card #1: Borrowing Usage Trend -->
-                <div class="diagram-card" data-diagram="usage_trend">
-                    <div class="diagram-card-head">
-                        <h3>Borrowing Usage Trend</h3>
-                        <span class="diagram-card-hint">View Data &rarr;</span>
+                <div class="diagram-card diagram-icon-card" data-diagram="usage_trend" role="button" tabindex="0">
+                    <div class="diagram-icon-box diagram-icon-green" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <polyline points="22 7 13.5 15.5 8.5 10.5 2 17"></polyline>
+                            <polyline points="16 7 22 7 22 13"></polyline>
+                        </svg>
                     </div>
-                    <div class="diagram-preview-wrap">
-                        <canvas id="preview_usage_trend"></canvas>
+                    <div class="diagram-icon-body">
+                        <div class="diagram-icon-head">
+                            <h3>Borrowing Usage Trend</h3>
+                            <span class="diagram-card-hint">View Data &rarr;</span>
+                        </div>
+                        <p>Daily and monthly digital e-book borrowing activity over time.</p>
                     </div>
                 </div>
 
                 <!-- Card #2: Peak Borrowing Hours -->
-                <div class="diagram-card" data-diagram="peak_hours">
-                    <div class="diagram-card-head">
-                        <h3>Peak Borrowing Hours</h3>
-                        <span class="diagram-card-hint">View Data &rarr;</span>
+                <div class="diagram-card diagram-icon-card" data-diagram="peak_hours" role="button" tabindex="0">
+                    <div class="diagram-icon-box diagram-icon-amber" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="10"></circle>
+                            <polyline points="12 6 12 12 16 14"></polyline>
+                        </svg>
                     </div>
-                    <div class="diagram-preview-wrap">
-                        <canvas id="preview_peak_hours"></canvas>
+                    <div class="diagram-icon-body">
+                        <div class="diagram-icon-head">
+                            <h3>Peak Borrowing Hours</h3>
+                            <span class="diagram-card-hint">View Data &rarr;</span>
+                        </div>
+                        <p>Hourly borrowing load across operating hours or a specific date.</p>
                     </div>
                 </div>
 
                 <!-- Card #3: Campus Borrowing Distribution -->
-                <div class="diagram-card" data-diagram="campus_distribution">
-                    <div class="diagram-card-head">
-                        <h3>Campus Borrowing Distribution</h3>
-                        <span class="diagram-card-hint">View Data &rarr;</span>
+                <div class="diagram-card diagram-icon-card" data-diagram="campus_distribution" role="button" tabindex="0">
+                    <div class="diagram-icon-box diagram-icon-blue" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M3 21h18"></path>
+                            <path d="M5 21V7l7-4 7 4v14"></path>
+                            <path d="M9 21v-4h6v4"></path>
+                            <path d="M9 10h.01"></path>
+                            <path d="M15 10h.01"></path>
+                            <path d="M9 14h.01"></path>
+                            <path d="M15 14h.01"></path>
+                        </svg>
                     </div>
-                    <div class="diagram-preview-wrap">
-                        <canvas id="preview_campus_distribution"></canvas>
+                    <div class="diagram-icon-body">
+                        <div class="diagram-icon-head">
+                            <h3>Campus Borrowing Distribution</h3>
+                            <span class="diagram-card-hint">View Data &rarr;</span>
+                        </div>
+                        <p>Side-by-side circulation comparison across all 4 JHCSC campuses.</p>
                     </div>
                 </div>
 
                 <!-- Card #4: Sex Distribution (GAD) -->
-                <div class="diagram-card" data-diagram="gender_distribution">
-                    <div class="diagram-card-head">
-                        <h3>Sex Distribution (GAD)</h3>
-                        <span class="diagram-card-hint">View Data &rarr;</span>
+                <div class="diagram-card diagram-icon-card" data-diagram="gender_distribution" role="button" tabindex="0">
+                    <div class="diagram-icon-box diagram-icon-purple" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+                            <circle cx="9" cy="7" r="4"></circle>
+                            <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+                            <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+                        </svg>
                     </div>
-                    <div class="diagram-preview-wrap">
-                        <canvas id="preview_gender_distribution"></canvas>
+                    <div class="diagram-icon-body">
+                        <div class="diagram-icon-head">
+                            <h3>Sex Distribution (GAD)</h3>
+                            <span class="diagram-card-hint">View Data &rarr;</span>
+                        </div>
+                        <p>Gender and Development breakdown of student e-book borrowers.</p>
                     </div>
                 </div>
 
                 <!-- Card #5: Most Borrowed Subjects -->
-                <div class="diagram-card" data-diagram="borrowed_subjects">
-                    <div class="diagram-card-head">
-                        <h3>Most Borrowed Subjects</h3>
-                        <span class="diagram-card-hint">View Data &rarr;</span>
+                <div class="diagram-card diagram-icon-card" data-diagram="borrowed_subjects" role="button" tabindex="0">
+                    <div class="diagram-icon-box diagram-icon-teal" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+                            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+                        </svg>
                     </div>
-                    <div class="diagram-preview-wrap">
-                        <canvas id="preview_borrowed_subjects"></canvas>
+                    <div class="diagram-icon-body">
+                        <div class="diagram-icon-head">
+                            <h3>Most Borrowed Subjects</h3>
+                            <span class="diagram-card-hint">View Data &rarr;</span>
+                        </div>
+                        <p>Subject categories ranked by total digital borrowing volume.</p>
                     </div>
                 </div>
 
                 <!-- Card #6: Borrower Academic Programs -->
-                <div class="diagram-card" data-diagram="student_programs">
-                    <div class="diagram-card-head">
-                        <h3>Borrower Academic Programs</h3>
-                        <span class="diagram-card-hint">View Data &rarr;</span>
+                <div class="diagram-card diagram-icon-card" data-diagram="student_programs" role="button" tabindex="0">
+                    <div class="diagram-icon-box diagram-icon-indigo" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M22 10v6M2 10l10-5 10 5-10 5z"></path>
+                            <path d="M6 12v5c0 2 3 3 6 3s6-1 6-3v-5"></path>
+                        </svg>
                     </div>
-                    <div class="diagram-preview-wrap">
-                        <canvas id="preview_student_programs"></canvas>
+                    <div class="diagram-icon-body">
+                        <div class="diagram-icon-head">
+                            <h3>Borrower Academic Programs</h3>
+                            <span class="diagram-card-hint">View Data &rarr;</span>
+                        </div>
+                        <p>Borrowing activity across official JHCSC bachelor's and master's programs.</p>
                     </div>
                 </div>
 
                 <!-- Card #7: Borrower Year Level Distribution -->
-                <div class="diagram-card" data-diagram="student_years">
-                    <div class="diagram-card-head">
-                        <h3>Borrower Year Level Distribution</h3>
-                        <span class="diagram-card-hint">View Data &rarr;</span>
+                <div class="diagram-card diagram-icon-card" data-diagram="student_years" role="button" tabindex="0">
+                    <div class="diagram-icon-box diagram-icon-orange" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <line x1="18" y1="20" x2="18" y2="10"></line>
+                            <line x1="12" y1="20" x2="12" y2="4"></line>
+                            <line x1="6" y1="20" x2="6" y2="14"></line>
+                        </svg>
                     </div>
-                    <div class="diagram-preview-wrap">
-                        <canvas id="preview_student_years"></canvas>
+                    <div class="diagram-icon-body">
+                        <div class="diagram-icon-head">
+                            <h3>Borrower Year Level Distribution</h3>
+                            <span class="diagram-card-hint">View Data &rarr;</span>
+                        </div>
+                        <p>Student borrowing distribution from 1st Year through 4th Year.</p>
                     </div>
                 </div>
 
                 <!-- Card #8: Student Favorites by Subject -->
-                <div class="diagram-card" data-diagram="favorited_subjects">
-                    <div class="diagram-card-head">
-                        <h3>Student Favorites by Subject</h3>
-                        <span class="diagram-card-hint">View Data &rarr;</span>
+                <div class="diagram-card diagram-icon-card" data-diagram="favorited_subjects" role="button" tabindex="0">
+                    <div class="diagram-icon-box diagram-icon-rose" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
+                        </svg>
                     </div>
-                    <div class="diagram-preview-wrap">
-                        <canvas id="preview_favorited_subjects"></canvas>
+                    <div class="diagram-icon-body">
+                        <div class="diagram-icon-head">
+                            <h3>Student Favorites by Subject</h3>
+                            <span class="diagram-card-hint">View Data &rarr;</span>
+                        </div>
+                        <p>Book subjects most frequently bookmarked in student wishlists.</p>
                     </div>
-                </div>
-            </div>
-
-            <!-- Tier 3: Bottom Leaderboards Panel (A: Top Borrowed, B: Most Favorited, C: Top Student Borrowers) -->
-            <div class="analytics-leaderboard-panel">
-                <div class="dash-panel-head">
-                    <div>
-                        <h3 id="leaderboardPanelTitle">🏆 Top Borrowed E-Books Leaderboard</h3>
-                        <p id="leaderboardPanelSub" style="margin: 3px 0 0; font-size: 0.8rem; color: #64748B;">
-                            Highest-circulating digital titles in the selected period
-                        </p>
-                    </div>
-
-                    <div class="leaderboard-tabs no-print" role="tablist" aria-label="Leaderboard switcher">
-                        <button
-                            type="button"
-                            class="leaderboard-tab-btn active"
-                            id="lbTabBtnBorrowed"
-                            onclick="switchLeaderboardTab('borrowed')"
-                        >
-                            🏆 Top Borrowed E-Books
-                        </button>
-                        <button
-                            type="button"
-                            class="leaderboard-tab-btn"
-                            id="lbTabBtnFavorited"
-                            onclick="switchLeaderboardTab('favorited')"
-                        >
-                            ❤️ Most Favorited E-Books
-                        </button>
-                        <button
-                            type="button"
-                            class="leaderboard-tab-btn"
-                            id="lbTabBtnReaders"
-                            onclick="switchLeaderboardTab('readers')"
-                        >
-                            🎓 Top Student Borrowers
-                        </button>
-                    </div>
-                </div>
-
-                <div class="table-wrap">
-                    <table class="data-table">
-                        <thead id="leaderboardTableHead"></thead>
-                        <tbody id="leaderboardTableBody"></tbody>
-                    </table>
                 </div>
             </div>
         </div>
@@ -1651,9 +1773,170 @@ require_once __DIR__ . '/includes/header.php';
     </section>
 
     <!-- ═══════════════════════════════════════════════════════════════════════
-         TAB 2: OPERATIONAL LOANS LOG
+         TAB 2: DEDICATED LEADERBOARDS (ON-DEMAND, DEFAULT LAST 30 DAYS)
+         ═══════════════════════════════════════════════════════════════════════ -->
+    <section id="panelLeaderboards" style="<?= $mainTab === 'leaderboards' ? '' : 'display: none;' ?>">
+        <div class="analytics-toolbar no-print">
+            <div class="analytics-filters-group">
+                <div class="range-pills" role="group" aria-label="Leaderboard timeframe filter">
+                    <?php foreach ($rangeLabels as $rKey => $rLabel): ?>
+                        <?php $shortLbl = ($rKey === 'year') ? 'This Year' : $rLabel; ?>
+                        <button
+                            type="button"
+                            class="range-pill <?= $range === $rKey ? 'active' : '' ?>"
+                            data-lb-range-pill="<?= htmlspecialchars($rKey) ?>"
+                            onclick="onLeaderboardRangeSelect('<?= htmlspecialchars($rKey) ?>')"
+                        >
+                            <?= htmlspecialchars($shortLbl) ?>
+                        </button>
+                    <?php endforeach; ?>
+                </div>
+            </div>
+
+            <div class="analytics-actions-group">
+                <a
+                    id="exportLeaderboardCsvBtn"
+                    href="loans.php?export=leaderboards_csv&amp;range=<?= urlencode($range) ?>"
+                    class="btn btn-sm btn-secondary"
+                    title="Download all leaderboards for the selected period as Excel-ready CSV"
+                >
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                        <polyline points="7 10 12 15 17 10"></polyline>
+                        <line x1="12" y1="15" x2="12" y2="3"></line>
+                    </svg>
+                    Export CSV
+                </a>
+
+                <button type="button" class="btn btn-sm btn-green" onclick="triggerPrintReport()">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="6 9 6 2 18 2 18 9"></polyline>
+                        <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path>
+                        <rect x="6" y="14" width="12" height="8"></rect>
+                    </svg>
+                    Print Report
+                </button>
+            </div>
+        </div>
+
+        <div class="analytics-leaderboard-panel">
+            <div class="dash-panel-head">
+                <div>
+                    <h3 id="leaderboardPanelTitle">🏆 Top Borrowed E-Books Leaderboard</h3>
+                    <p id="leaderboardPanelSub" style="margin: 3px 0 0; font-size: 0.8rem; color: #64748B;">
+                        Highest-circulating digital titles in the selected period
+                    </p>
+                </div>
+
+                <div class="leaderboard-tabs no-print" role="tablist" aria-label="Leaderboard switcher">
+                    <button
+                        type="button"
+                        class="leaderboard-tab-btn active"
+                        id="lbTabBtnBorrowed"
+                        onclick="switchLeaderboardTab('borrowed')"
+                    >
+                        🏆 Top Borrowed E-Books
+                    </button>
+                    <button
+                        type="button"
+                        class="leaderboard-tab-btn"
+                        id="lbTabBtnFavorited"
+                        onclick="switchLeaderboardTab('favorited')"
+                    >
+                        ❤️ Most Favorited E-Books
+                    </button>
+                    <button
+                        type="button"
+                        class="leaderboard-tab-btn"
+                        id="lbTabBtnReaders"
+                        onclick="switchLeaderboardTab('readers')"
+                    >
+                        🎓 Top Student Borrowers
+                    </button>
+                </div>
+            </div>
+
+            <div class="table-wrap">
+                <table class="data-table">
+                    <thead id="leaderboardTableHead"></thead>
+                    <tbody id="leaderboardTableBody"></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════════
+         TAB 3: OPERATIONAL LOANS LOG (WITH ALL-TIME KPI SUMMARY CARDS ON TOP)
          ═══════════════════════════════════════════════════════════════════════ -->
     <section id="panelLog" style="<?= $mainTab === 'log' ? '' : 'display: none;' ?>">
+        <!-- All-Time Headline KPI Cards -->
+        <div class="stats-grid" style="margin-top: 0; margin-bottom: 1.25rem;">
+            <div class="stat-card stat-card-green">
+                <div class="stat-card-inner">
+                    <div>
+                        <div class="stat-label">Total Borrows</div>
+                        <div class="stat-value" id="kpiTotalBorrowsVal"><?= $kpis !== null ? (int) $kpis['totalBorrows'] : '—' ?></div>
+                        <div class="stat-sub" id="kpiTotalBorrowsSub"><?= $kpis !== null ? ((int) $kpis['pdfBorrows'] . ' PDF &bull; ' . (int) $kpis['epubBorrows'] . ' EPUB') : 'Loading all-time totals...' ?></div>
+                    </div>
+                    <div class="stat-icon-box stat-icon-green" title="Total Digital Borrows (All Time)">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+                            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+                        </svg>
+                    </div>
+                </div>
+            </div>
+
+            <div class="stat-card stat-card-amber">
+                <div class="stat-card-inner">
+                    <div>
+                        <div class="stat-label">Expired Loans</div>
+                        <div class="stat-value" id="kpiExpiredLoansVal"><?= $kpis !== null ? (int) $kpis['expiredLoans'] : '—' ?></div>
+                        <div class="stat-sub" id="kpiExpiredLoansSub"><?= $kpis !== null ? ('Completed loan window' . ((int) $kpis['expiredLoans'] === 1 ? '' : 's')) : 'All-time completed loans' ?></div>
+                    </div>
+                    <div class="stat-icon-box stat-icon-amber" title="Expired Digital Loans (All Time)">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="10"></circle>
+                            <polyline points="12 6 12 12 16 14"></polyline>
+                        </svg>
+                    </div>
+                </div>
+            </div>
+
+            <div class="stat-card stat-card-blue">
+                <div class="stat-card-inner">
+                    <div>
+                        <div class="stat-label">Unique Borrowers</div>
+                        <div class="stat-value" id="kpiUniqueBorrowersVal"><?= $kpis !== null ? (int) $kpis['uniqueBorrowers'] : '—' ?></div>
+                        <div class="stat-sub" id="kpiUniqueBorrowersSub"><?= $kpis !== null ? ('Distinct student' . ((int) $kpis['uniqueBorrowers'] === 1 ? '' : 's')) : 'All-time distinct readers' ?></div>
+                    </div>
+                    <div class="stat-icon-box stat-icon-blue" title="Unique Student Borrowers (All Time)">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+                            <circle cx="9" cy="7" r="4"></circle>
+                            <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+                            <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+                        </svg>
+                    </div>
+                </div>
+            </div>
+
+            <div class="stat-card stat-card-purple">
+                <div class="stat-card-inner">
+                    <div>
+                        <div class="stat-label">Saved Favorites</div>
+                        <div class="stat-value" id="kpiSavedFavoritesVal"><?= $kpis !== null ? (int) $kpis['savedFavorites'] : '—' ?></div>
+                        <div class="stat-sub" id="kpiSavedFavoritesSub"><?= $kpis !== null ? ('Wishlist save' . ((int) $kpis['savedFavorites'] === 1 ? '' : 's')) : 'All-time wishlist saves' ?></div>
+                    </div>
+                    <div class="stat-icon-box stat-icon-purple" title="Saved Student Favorites (All Time)">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
+                        </svg>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <div class="card">
             <form method="GET" action="loans.php" class="filter-bar" data-live-filter-form="#loans-tbody" data-page-size="10">
                 <input
@@ -1810,12 +2093,15 @@ require_once __DIR__ . '/includes/header.php';
 
 <script src="../assets/js/vendor/chart.umd.js"></script>
 <script>
-    // ── Embedded Configuration & Initial Server Payload ─────────────────────
-    const CAMPUS_COURSES_MAP = <?= json_encode($campusCoursesMap) ?>;
-    const ALL_COURSES_MAP    = <?= json_encode($allCoursesMap) ?>;
-    const MASTERS_CODES      = <?= json_encode($mastersCodes) ?>;
-    const RANGE_LABELS       = <?= json_encode($rangeLabels) ?>;
-    let currentAnalyticsData = <?= json_encode($initialAnalytics) ?>;
+    // ── Embedded Configuration & On-Demand Initial Payloads ─────────────────
+    const CAMPUS_COURSES_MAP   = <?= json_encode($campusCoursesMap) ?>;
+    const ALL_COURSES_MAP      = <?= json_encode($allCoursesMap) ?>;
+    const MASTERS_CODES        = <?= json_encode($mastersCodes) ?>;
+    const RANGE_LABELS         = <?= json_encode($rangeLabels) ?>;
+    const INITIAL_MAIN_TAB     = <?= json_encode($mainTab) ?>;
+    const INITIAL_RANGE        = <?= json_encode($range) ?>;
+    let leaderboardData        = <?= json_encode($initialLeaderboards) ?>;
+    let kpiData                = <?= json_encode($kpis) ?>;
 
     // ── Offline Canvas Plugins (White Background + Value/Percentage Labels) ──
     const whiteBackgroundPlugin = {
@@ -1995,8 +2281,8 @@ require_once __DIR__ . '/includes/header.php';
     };
 
     // ── State Variables ─────────────────────────────────────────────────────
-    let previewCharts        = {};
     let detailChart          = null;
+    let activeMainTab        = INITIAL_MAIN_TAB || 'analytics';
     let activeDiagramKey     = null;
     let activeChartType      = null;
     let activeLeaderboard    = 'borrowed';
@@ -2004,9 +2290,17 @@ require_once __DIR__ . '/includes/header.php';
     let customItemColors     = {}; // itemKey -> hexColor
     let excludedItemKeys     = new Set(); // Set of excluded itemKeys
     let currentCircularItems = []; // Array of active circular items
+    let detailRequestToken   = 0;
 
-    let galleryState = {
-        range: currentAnalyticsData.filters.range || 'all'
+    let leaderboardState = {
+        range:   INITIAL_RANGE || '30d',
+        loaded:  leaderboardData !== null,
+        loading: false
+    };
+
+    let kpiState = {
+        loaded:  kpiData !== null,
+        loading: false
     };
 
     function escapeHtml(s) {
@@ -2043,37 +2337,40 @@ require_once __DIR__ . '/includes/header.php';
         });
     }
 
-    // ── Tab Switching (Analytics vs Loans Log) ──────────────────────────────
+    // ── Tab Switching (Analytics & Reports, Leaderboards, Loans Log) ────────
     function switchMainTab(tab) {
-        const btnAnalytics   = document.getElementById('tabBtnAnalytics');
-        const btnLog         = document.getElementById('tabBtnLog');
-        const panelAnalytics = document.getElementById('panelAnalytics');
-        const panelLog       = document.getElementById('panelLog');
+        const nextTab         = (tab === 'leaderboards' || tab === 'log') ? tab : 'analytics';
+        activeMainTab         = nextTab;
 
-        if (tab === 'log') {
-            btnAnalytics.classList.remove('active');
-            btnLog.classList.add('active');
-            panelAnalytics.style.display = 'none';
-            panelLog.style.display = '';
-        } else {
-            btnLog.classList.remove('active');
-            btnAnalytics.classList.add('active');
-            panelLog.style.display = 'none';
-            panelAnalytics.style.display = '';
-            Object.values(previewCharts).forEach(ch => {
-                try { ch.resize(); } catch (e) {}
-            });
-            if (detailChart) {
-                try { detailChart.resize(); } catch (e) {}
-            }
+        const btnAnalytics    = document.getElementById('tabBtnAnalytics');
+        const btnLeaderboards = document.getElementById('tabBtnLeaderboards');
+        const btnLog          = document.getElementById('tabBtnLog');
+        const panelAnalytics  = document.getElementById('panelAnalytics');
+        const panelLb         = document.getElementById('panelLeaderboards');
+        const panelLog        = document.getElementById('panelLog');
+
+        btnAnalytics?.classList.toggle('active', nextTab === 'analytics');
+        btnLeaderboards?.classList.toggle('active', nextTab === 'leaderboards');
+        btnLog?.classList.toggle('active', nextTab === 'log');
+
+        if (panelAnalytics) panelAnalytics.style.display = (nextTab === 'analytics') ? '' : 'none';
+        if (panelLb)        panelLb.style.display        = (nextTab === 'leaderboards') ? '' : 'none';
+        if (panelLog)       panelLog.style.display       = (nextTab === 'log') ? '' : 'none';
+
+        if (nextTab === 'analytics' && detailChart) {
+            try { detailChart.resize(); } catch (e) {}
+        } else if (nextTab === 'leaderboards' && !leaderboardState.loaded && !leaderboardState.loading) {
+            loadLeaderboardsData(leaderboardState.range);
+        } else if (nextTab === 'log' && !kpiState.loaded && !kpiState.loading) {
+            loadLoansLogKpis();
         }
 
         try {
             const url = new URL(window.location);
-            if (tab === 'log') {
-                url.searchParams.set('tab', 'log');
-            } else {
+            if (nextTab === 'analytics') {
                 url.searchParams.delete('tab');
+            } else {
+                url.searchParams.set('tab', nextTab);
             }
             window.history.replaceState({}, '', url);
         } catch (e) {}
@@ -2122,50 +2419,111 @@ require_once __DIR__ . '/includes/header.php';
         programSelectEl.disabled = false;
     }
 
-    // ── Gallery View Date Filter Handler ────────────────────────────────────
-    function onGalleryRangeSelect(newRange) {
-        galleryState.range = newRange;
-        document.querySelectorAll('[data-range-pill]').forEach(btn => {
-            btn.classList.toggle('active', btn.getAttribute('data-range-pill') === newRange);
+    // ── On-Demand Leaderboards Date Filter & Fetch ──────────────────────────
+    function onLeaderboardRangeSelect(newRange) {
+        leaderboardState.range = newRange;
+        document.querySelectorAll('[data-lb-range-pill]').forEach(btn => {
+            btn.classList.toggle('active', btn.getAttribute('data-lb-range-pill') === newRange);
         });
-        refreshGalleryAnalytics();
-    }
-
-    async function refreshGalleryAnalytics() {
-        const params = new URLSearchParams({
-            ajax:  'analytics',
-            range: galleryState.range
-        });
-
-        // Update CSV export link & URL query params
-        const csvBtn = document.getElementById('exportCsvBtn');
+        const csvBtn = document.getElementById('exportLeaderboardCsvBtn');
         if (csvBtn) {
-            const csvParams = new URLSearchParams({ export: 'csv', range: galleryState.range });
-            csvBtn.href = 'loans.php?' + csvParams.toString();
+            csvBtn.href = 'loans.php?export=leaderboards_csv&range=' + encodeURIComponent(newRange);
         }
-
         try {
             const url = new URL(window.location);
-            if (galleryState.range !== 'all') url.searchParams.set('range', galleryState.range);
+            if (newRange !== '30d') url.searchParams.set('range', newRange);
             else url.searchParams.delete('range');
             window.history.replaceState({}, '', url);
         } catch (e) {}
+        loadLeaderboardsData(newRange);
+    }
 
+    async function fetchJsonWithTimeout(url, timeoutMs = 15000) {
+        const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
         try {
-            const res  = await fetch('loans.php?' + params.toString());
-            const data = await res.json();
-            if (data.status === 'success') {
-                currentAnalyticsData = data;
-                renderKpiCards(data.kpis);
-                renderGalleryPreviews(data);
-                renderLeaderboardPanel(data.leaderboards);
+            const opts = controller ? { signal: controller.signal } : {};
+            const res  = await fetch(url, opts);
+            let data   = null;
+            try { data = await res.json(); } catch (e) { data = null; }
+            if (!res.ok) {
+                const msg = (data && data.message) ? data.message : 'The server is currently busy. Please try again in a moment.';
+                throw new Error(msg);
             }
-        } catch (err) {
-            console.error('Error refreshing gallery analytics:', err);
+            return data;
+        } finally {
+            if (timer) clearTimeout(timer);
         }
     }
 
-    // ── Render Top 4 KPI Cards ──────────────────────────────────────────────
+    async function loadLeaderboardsData(rangeVal) {
+        const tbody = document.getElementById('leaderboardTableBody');
+        leaderboardState.loading = true;
+        if (tbody) {
+            tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:#64748b; padding:2rem;">Loading leaderboard data...</td></tr>';
+        }
+        try {
+            const params = new URLSearchParams({
+                ajax:    'analytics',
+                section: 'leaderboards',
+                range:   rangeVal || '30d'
+            });
+            const data = await fetchJsonWithTimeout('loans.php?' + params.toString(), 15000);
+            if (data && data.status === 'success' && data.leaderboards) {
+                leaderboardData         = data.leaderboards;
+                leaderboardState.loaded = true;
+                renderLeaderboardPanel(leaderboardData);
+            } else {
+                throw new Error('The server is currently busy. Please try again in a moment.');
+            }
+        } catch (err) {
+            console.error('Error loading leaderboards:', err);
+            const msg = (err && err.name === 'AbortError')
+                ? 'The request took too long because the server is busy. Please try again in a moment.'
+                : 'The server is currently busy. Please try again in a moment.';
+            if (tbody) {
+                tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:#b91c1c; padding:2rem;">${escapeHtml(msg)} <button type="button" class="btn btn-sm btn-secondary" style="margin-left:0.5rem;" onclick="loadLeaderboardsData(leaderboardState.range)">Try Again</button></td></tr>`;
+            }
+            if (typeof Toast !== 'undefined' && Toast.warning) {
+                Toast.warning(msg);
+            }
+        } finally {
+            leaderboardState.loading = false;
+        }
+    }
+
+    // ── On-Demand All-Time KPI Cards for Loans Log Tab ──────────────────────
+    async function loadLoansLogKpis() {
+        kpiState.loading = true;
+        try {
+            const params = new URLSearchParams({
+                ajax:    'analytics',
+                section: 'kpis',
+                range:   'all'
+            });
+            const data = await fetchJsonWithTimeout('loans.php?' + params.toString(), 15000);
+            if (data && data.status === 'success' && data.kpis) {
+                kpiData         = data.kpis;
+                kpiState.loaded = true;
+                renderKpiCards(kpiData);
+            } else {
+                throw new Error('The server is currently busy. Please try again in a moment.');
+            }
+        } catch (err) {
+            console.error('Error loading KPI totals:', err);
+            const tbSub = document.getElementById('kpiTotalBorrowsSub');
+            if (tbSub) {
+                tbSub.innerHTML = 'Server busy &bull; <a href="#" onclick="event.preventDefault(); loadLoansLogKpis();" style="color:var(--primary); font-weight:600;">Try Again</a>';
+            }
+            if (typeof Toast !== 'undefined' && Toast.warning) {
+                Toast.warning('The server is currently busy. Please try again in a moment.');
+            }
+        } finally {
+            kpiState.loading = false;
+        }
+    }
+
+    // ── Render Top 4 KPI Cards (Inside Loans Log Tab) ───────────────────────
     function renderKpiCards(kpis) {
         if (!kpis) return;
         const tbVal = document.getElementById('kpiTotalBorrowsVal');
@@ -2187,150 +2545,17 @@ require_once __DIR__ . '/includes/header.php';
         if (sfSub) sfSub.textContent = `Wishlist save${kpis.savedFavorites === 1 ? '' : 's'}`;
     }
 
-    // ── Render All 8 Preview Charts in Gallery Cards ────────────────────────
-    function renderGalleryPreviews(data) {
-        // #1 Borrowing Usage Trend
-        renderSinglePreview('preview_usage_trend', 'line', data.trendLabels, data.trendData, '#108A43');
-
-        // #2 Peak Borrowing Hours
-        renderSinglePreview('preview_peak_hours', 'line', data.hourLabels, data.hourData, '#108A43', true);
-
-        // #3 Campus Borrowing Distribution
-        renderSinglePreview('preview_campus_distribution', 'bar', data.campusShortLabels, data.campusData, campusColors);
-
-        // #4 Sex Distribution (GAD)
-        const gadColors = (data.genderLabels || []).map(g => sexColorMap[g] || '#94a3b8');
-        renderSinglePreview('preview_gender_distribution', 'doughnut', data.genderLabels, data.genderData, gadColors);
-
-        // #5 Most Borrowed Subjects
-        renderSinglePreview('preview_borrowed_subjects', 'doughnut', data.borrowedSubjectLabels, data.borrowedSubjectData, vibrantPalette);
-
-        // #6 Borrower Academic Programs
-        renderSinglePreview('preview_student_programs', 'bar', data.courseLabels, data.courseData, vibrantPalette);
-
-        // #7 Borrower Year Level Distribution
-        renderSinglePreview('preview_student_years', 'bar', data.yearLabels, data.yearData, '#108A43');
-
-        // #8 Student Favorites by Subject
-        renderSinglePreview('preview_favorited_subjects', 'doughnut', data.favoritedSubjectLabels, data.favoritedSubjectData, vibrantPalette);
-    }
-
-    function renderSinglePreview(canvasId, type, labels, dataPoints, colors, isHourly = false) {
-        if (previewCharts[canvasId]) {
-            previewCharts[canvasId].destroy();
-            delete previewCharts[canvasId];
-        }
-        const canvas = document.getElementById(canvasId);
-        if (!canvas || typeof Chart === 'undefined') return;
-
-        const isCircular   = (type === 'doughnut' || type === 'pie');
-        const isLine       = (type === 'line');
-        const isHorizontal = (type === 'horizontalBar');
-
-        let plotLabels = labels || [];
-        let plotData   = (dataPoints || []).map(v => parseFloat(v) || 0);
-        let plotColors = colors;
-
-        // For circular charts (Doughnut/Pie), if all values are 0, render a subtle placeholder ring so the preview isn't blank
-        const sumData = plotData.reduce((a, b) => a + b, 0);
-        let isEmptyPlaceholder = false;
-        if (isCircular && sumData === 0) {
-            isEmptyPlaceholder = true;
-            plotLabels = ['No data recorded yet'];
-            plotData   = [1];
-            plotColors = ['#E2E8F0'];
-        }
-
-        const formattedLabels = (isCircular || isHorizontal)
-            ? plotLabels
-            : (isHourly ? formatHourLabels(plotLabels) : formatSubjectLabels(plotLabels));
-
-        const dataset = {
-            data: plotData,
-            backgroundColor: plotColors,
-            borderWidth: isCircular ? 2 : 2.5
-        };
-
-        if (isCircular) {
-            dataset.borderColor = '#ffffff';
-        } else if (isLine) {
-            const stroke = Array.isArray(colors) ? colors[0] : (colors || '#108A43');
-            dataset.borderColor          = stroke;
-            dataset.backgroundColor      = stroke + '1F';
-            dataset.fill                 = true;
-            dataset.tension              = 0.35;
-            dataset.pointBackgroundColor = stroke;
-            dataset.pointRadius          = (ctx) => {
-                const val = parseFloat(ctx.dataset.data[ctx.dataIndex]) || 0;
-                return val > 0 ? 3.5 : 1.5;
-            };
-        } else {
-            dataset.borderRadius    = 4;
-            dataset.maxBarThickness = 34;
-        }
-
-        previewCharts[canvasId] = new Chart(canvas, {
-            type: isHorizontal ? 'bar' : type,
-            data: {
-                labels: formattedLabels,
-                datasets: [dataset]
-            },
-            options: {
-                indexAxis: isHorizontal ? 'y' : 'x',
-                responsive: true,
-                maintainAspectRatio: false,
-                cutout: type === 'doughnut' ? '56%' : undefined,
-                plugins: {
-                    legend: { display: false },
-                    inlineValueLabels: { display: false },
-                    tooltip: {
-                        enabled: !isEmptyPlaceholder,
-                        padding: 8,
-                        callbacks: {
-                            title(items) {
-                                if (!items || !items.length) return '';
-                                const idx = items[0].dataIndex;
-                                return (plotLabels && plotLabels[idx]) || items[0].label;
-                            }
-                        }
-                    }
-                },
-                scales: isCircular ? {
-                    x: { display: false },
-                    y: { display: false }
-                } : {
-                    x: {
-                        grid: { display: false },
-                        ticks: {
-                            font: { size: isHourly ? 9 : 10, weight: '600' },
-                            color: '#64748b',
-                            maxRotation: 0,
-                            minRotation: 0,
-                            autoSkip: true
-                        }
-                    },
-                    y: {
-                        beginAtZero: true,
-                        suggestedMax: 4,
-                        grid: { color: '#f1f5f9', drawBorder: false },
-                        ticks: {
-                            font: { size: 10 },
-                            color: '#94a3b8',
-                            precision: 0
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    // ── Bottom Leaderboard Panel (A: Borrowed, B: Favorited, C: Readers) ────
+    // ── Leaderboards Panel (A: Borrowed, B: Favorited, C: Readers) ──────────
     function switchLeaderboardTab(tabKey) {
         activeLeaderboard = tabKey;
         document.getElementById('lbTabBtnBorrowed')?.classList.toggle('active', tabKey === 'borrowed');
         document.getElementById('lbTabBtnFavorited')?.classList.toggle('active', tabKey === 'favorited');
         document.getElementById('lbTabBtnReaders')?.classList.toggle('active', tabKey === 'readers');
-        renderLeaderboardPanel(currentAnalyticsData.leaderboards);
+        if (leaderboardData) {
+            renderLeaderboardPanel(leaderboardData);
+        } else if (!leaderboardState.loading) {
+            loadLeaderboardsData(leaderboardState.range);
+        }
     }
 
     function makeRankBadge(rank) {
@@ -2845,7 +3070,7 @@ require_once __DIR__ . '/includes/header.php';
         const bar = document.getElementById('detailFilterBar');
         if (!bar) return;
 
-        const curRange = galleryState.range || 'all';
+        const curRange = '30d';
         const todayIso = new Date().toISOString().split('T')[0];
 
         let html = '';
@@ -2950,13 +3175,17 @@ require_once __DIR__ . '/includes/header.php';
     async function refreshDetailData() {
         if (!activeDiagramKey) return;
 
-        const rangeEl = document.getElementById('detailRangeSelect');
-        const dateEl  = document.getElementById('detailSpecificDateInput');
-        const campEl  = document.getElementById('detailCampusSelect');
-        const progEl  = document.getElementById('detailProgramSelect');
-        const ylEl    = document.getElementById('detailYearLevelSelect');
+        const reqToken = ++detailRequestToken;
+        const rangeEl  = document.getElementById('detailRangeSelect');
+        const dateEl   = document.getElementById('detailSpecificDateInput');
+        const campEl   = document.getElementById('detailCampusSelect');
+        const progEl   = document.getElementById('detailProgramSelect');
+        const ylEl     = document.getElementById('detailYearLevelSelect');
 
-        const params = new URLSearchParams({ ajax: 'analytics' });
+        const params = new URLSearchParams({
+            ajax:    'analytics',
+            diagram: activeDiagramKey
+        });
         if (rangeEl) {
             if (rangeEl.value === 'specific_date') {
                 params.set('range', 'all');
@@ -2981,17 +3210,34 @@ require_once __DIR__ . '/includes/header.php';
             detailCsvBtn.href = 'loans.php?' + csvParams.toString();
         }
 
+        const tbody = document.getElementById('detailTableBody');
+        if (tbody) {
+            tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:#64748b; padding:1.75rem;">Loading report data...</td></tr>';
+        }
+
         try {
-            const res  = await fetch('loans.php?' + params.toString());
-            const data = await res.json();
-            if (data.status === 'success') {
+            const data = await fetchJsonWithTimeout('loans.php?' + params.toString(), 15000);
+            if (reqToken !== detailRequestToken) return;
+            if (data && data.status === 'success') {
                 latestDetailData = data;
                 renderDetailViewBanner(data);
                 renderDetailChart(data);
                 renderDetailTable(data);
+            } else {
+                throw new Error('The server is currently busy. Please try again in a moment.');
             }
         } catch (err) {
+            if (reqToken !== detailRequestToken) return;
             console.error('Error fetching detail view data:', err);
+            const msg = (err && err.name === 'AbortError')
+                ? 'The request took too long because the server is busy. Please try again in a moment.'
+                : 'The server is currently busy. Please try again in a moment.';
+            if (tbody) {
+                tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:#b91c1c; padding:1.75rem;">${escapeHtml(msg)} <button type="button" class="btn btn-sm btn-secondary" style="margin-left:0.5rem;" onclick="refreshDetailData()">Try Again</button></td></tr>`;
+            }
+            if (typeof Toast !== 'undefined' && Toast.warning) {
+                Toast.warning(msg);
+            }
         }
     }
 
@@ -3668,12 +3914,12 @@ require_once __DIR__ . '/includes/header.php';
             const progEl  = document.getElementById('detailProgramSelect');
             const ylEl    = document.getElementById('detailYearLevelSelect');
 
-            let periodLabel = RANGE_LABELS[galleryState.range] || 'All Time';
+            let periodLabel = RANGE_LABELS['30d'] || 'Last 30 Days';
             if (rangeEl) {
                 if (rangeEl.value === 'specific_date' && dateEl && dateEl.value) {
                     periodLabel = `Specific Date (${dateEl.value})`;
                 } else {
-                    periodLabel = RANGE_LABELS[rangeEl.value] || 'All Time';
+                    periodLabel = RANGE_LABELS[rangeEl.value] || 'Last 30 Days';
                 }
             }
 
@@ -3692,23 +3938,17 @@ require_once __DIR__ . '/includes/header.php';
             }
             parts.push(`Generated: ${escapeHtml(nowLabel)}`);
             banner.innerHTML = parts.join(' &bull; ');
+        } else if (activeMainTab === 'leaderboards') {
+            const periodLabel = RANGE_LABELS[leaderboardState.range] || 'Last 30 Days';
+            const lbTitle     = document.getElementById('leaderboardPanelTitle')?.textContent || 'Library Leaderboards';
+            banner.innerHTML  = `Report: <strong>${escapeHtml(lbTitle)}</strong> &bull; Period: <strong>${escapeHtml(periodLabel)}</strong> &bull; Generated: ${escapeHtml(nowLabel)}`;
         } else {
-            const periodLabel = RANGE_LABELS[galleryState.range] || 'All Time';
-            banner.innerHTML = `Period: <strong>${escapeHtml(periodLabel)}</strong> &bull; Generated: ${escapeHtml(nowLabel)}`;
+            banner.innerHTML = `Generated: ${escapeHtml(nowLabel)}`;
         }
     }
 
     function prepareChartsForPrint() {
         updatePrintScopeBanner();
-
-        // Resize all 8 gallery preview charts to fit the 2-column A4/Letter print card width
-        Object.values(previewCharts).forEach(ch => {
-            if (!ch) return;
-            try {
-                ch.resize(310, 185);
-                ch.update('none');
-            } catch (e) {}
-        });
 
         // Resize the active detail view chart to fit full-width A4/Letter print panel
         if (detailChart) {
@@ -3720,14 +3960,6 @@ require_once __DIR__ . '/includes/header.php';
     }
 
     function restoreChartsAfterPrint() {
-        Object.values(previewCharts).forEach(ch => {
-            if (!ch) return;
-            try {
-                ch.resize();
-                ch.update('none');
-            } catch (e) {}
-        });
-
         if (detailChart) {
             try {
                 detailChart.resize();
@@ -3746,21 +3978,30 @@ require_once __DIR__ . '/includes/header.php';
     window.addEventListener('beforeprint', prepareChartsForPrint);
     window.addEventListener('afterprint', restoreChartsAfterPrint);
 
-    // ── Boot Gallery & Bind Card Click Handlers on DOM Ready ────────────────
+    // ── Boot On-Demand Cards & Deep-Link Handlers on DOM Ready ──────────────
     document.addEventListener('DOMContentLoaded', function () {
-        renderGalleryPreviews(currentAnalyticsData);
-        renderLeaderboardPanel(currentAnalyticsData.leaderboards);
+        if (leaderboardData) {
+            renderLeaderboardPanel(leaderboardData);
+        }
 
         document.querySelectorAll('.diagram-card').forEach(card => {
-            card.addEventListener('click', () => {
+            const openCard = () => {
                 const key = card.getAttribute('data-diagram');
                 if (key) openDiagramDetail(key);
+            };
+            card.addEventListener('click', openCard);
+            card.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    openCard();
+                }
             });
         });
 
         const urlParams  = new URLSearchParams(window.location.search);
         const reqDiagram = urlParams.get('diagram');
         if (reqDiagram && DIAGRAM_REGISTRY[reqDiagram]) {
+            switchMainTab('analytics');
             openDiagramDetail(reqDiagram);
         }
     });

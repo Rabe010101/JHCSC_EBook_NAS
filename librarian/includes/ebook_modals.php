@@ -352,12 +352,7 @@ function renderLibrarianBookTableRow(array $book, string $toggleReturnUrl, bool 
             <div class="catalog-format-group">
                 <span class="badge <?= $ext === 'EPUB' ? 'badge-amber' : 'badge-blue' ?>">
                     <?= htmlspecialchars($ext ?: 'FILE') ?>
-                </span>
-                <?php if ($fileExists): ?>
-                    <span class="badge badge-gray" title="<?= htmlspecialchars((string) ($book['file_path'] ?? '')) ?>">On NAS</span>
-                <?php else: ?>
-                    <span class="badge badge-red" title="<?= htmlspecialchars((string) ($book['file_path'] ?? '')) ?>">Missing</span>
-                <?php endif; ?>
+                </span>               
             </div>
         </td>
         <td>
@@ -1372,7 +1367,7 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             boxEl.appendChild(track);
         }
 
-        function closeUploadEbookModal(modalId, prefix) {
+                function closeUploadEbookModal(modalId, prefix) {
             const ls = getLockedState(prefix);
             if (ls.submitting) return;
             if (ls.xhr) {
@@ -1382,8 +1377,39 @@ function renderUploadEbookModal(string $modalId = 'uploadModal', array $establis
             ls.inspectToken++;
             ls.inspectPromise = null;
             setFileInspectLoading(prefix, false, '');
+            clearLockedBook(prefix);
+
             const modalEl = document.getElementById(modalId);
-            if (modalEl) modalEl.classList.remove('open');
+            if (modalEl) {
+                const form = modalEl.querySelector('form');
+                if (form) form.reset();
+
+                ['subject', 'title', 'author', 'publisher', 'year_ed', 'language', 'isbn', 'tags', 'desc'].forEach(function (suffix) {
+                    const el = document.getElementById(prefix + suffix);
+                    if (el) el.dataset.autofilled = '';
+                });
+
+                const statusBox = document.getElementById(prefix + 'meta_status');
+                if (statusBox) {
+                    statusBox.style.display = 'none';
+                    statusBox.textContent = '';
+                }
+                const submitBox = document.getElementById(prefix + 'submit_status');
+                if (submitBox) {
+                    submitBox.style.display = 'none';
+                    submitBox.innerHTML = '';
+                }
+
+                renderDuplicateWarningBox(prefix, []);
+                setCoverPortraitPreview(prefix, '', '');
+                if (window.JHCSCTagInput) window.JHCSCTagInput.setFromString(prefix, '');
+                if (typeof updateSubjectCodePreview === 'function') updateSubjectCodePreview(prefix);
+
+                const body = modalEl.querySelector('.modal-ebook-body');
+                if (body) body.scrollTop = 0;
+
+                modalEl.classList.remove('open');
+            }
         }
 
         function formatDuplicateReasonLabel(reasonsStr) {
@@ -1957,8 +1983,7 @@ function renderViewEbookModal(): void {
                     <div class="book-detail-meta-row" style="margin-bottom: 0.55rem;">
                         <span class="badge badge-green" id="vw_subject_badge"></span>
                         <span class="badge badge-blue" id="vw_format_badge"></span>
-                        <span class="badge badge-green" id="vw_status_badge"></span>
-                        <span class="badge badge-gray" id="vw_nas_badge"></span>
+                        <span class="badge badge-green" id="vw_status_badge"></span>                        
                     </div>
 
                     <div style="font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); font-weight: 700; margin-bottom: 0.2rem;">
@@ -1966,11 +1991,7 @@ function renderViewEbookModal(): void {
                     </div>
                     <h2 class="book-detail-title" id="vw_title" style="margin-bottom: 0.75rem;"></h2>
 
-                    <div style="background: #F8FAFC; border: 1px solid var(--border); border-radius: 10px; padding: 0.75rem 0.9rem; margin-bottom: 0.9rem; display: grid; gap: 0.42rem; font-size: 0.83rem;">
-                        <div>
-                            <strong style="color: var(--text); font-weight: 600;">Book Code:</strong>
-                            <span class="code-pill" id="vw_book_code"></span>
-                        </div>
+                    <div style="background: #F8FAFC; border: 1px solid var(--border); border-radius: 10px; padding: 0.75rem 0.9rem; margin-bottom: 0.9rem; display: grid; gap: 0.42rem; font-size: 0.83rem;">                      
                         <div>
                             <strong style="color: var(--text); font-weight: 600;">Subject:</strong>
                             <span id="vw_subject"></span>
@@ -1998,11 +2019,7 @@ function renderViewEbookModal(): void {
                         <div>
                             <strong style="color: var(--text); font-weight: 600;">Tags:</strong>
                             <span id="vw_tags"></span>
-                        </div>
-                        <div>
-                            <strong style="color: var(--text); font-weight: 600;">File Path (NAS):</strong>
-                            <code id="vw_file_path" style="font-size: 0.77rem; color: var(--text-muted); word-break: break-all;"></code>
-                        </div>
+                        </div>                        
                     </div>
 
                     <div>
@@ -2064,13 +2081,8 @@ function renderViewEbookModal(): void {
             statusBadge.textContent = isActive ? 'Active' : 'Archived';
             statusBadge.className = 'badge ' + (isActive ? 'badge-green' : 'badge-gray');
 
-            const nasBadge = document.getElementById('vw_nas_badge');
-            nasBadge.textContent = currentViewBook.file_exists ? 'On NAS' : 'Missing on Disk';
-            nasBadge.className = 'badge ' + (currentViewBook.file_exists ? 'badge-gray' : 'badge-red');
-
-            document.getElementById('vw_title').textContent = currentViewBook.title || '';
-            const vwCodeEl = document.getElementById('vw_book_code');
-            if (vwCodeEl) vwCodeEl.textContent = currentViewBook.book_code || '—';
+            
+            document.getElementById('vw_title').textContent = currentViewBook.title || '';            
 
             const subjDisplay = currentViewBook.subject
                 ? (currentViewBook.subject + (currentViewBook.subject_code ? (' (' + currentViewBook.subject_code + ')') : ''))
@@ -2108,8 +2120,7 @@ function renderViewEbookModal(): void {
                 }
             }
             setViewMetaField('vw_description', currentViewBook.description, needLiveRead ? 'Reading summary from NAS file...' : 'No description provided.');
-
-            document.getElementById('vw_file_path').textContent = currentViewBook.file_path || 'Not set';
+          
             document.getElementById('vw_read_link').href = 'reader.php?code=' + encodeURIComponent(currentViewBook.book_code || '');
 
             document.getElementById('viewBookModal').classList.add('open');

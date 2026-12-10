@@ -201,10 +201,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 if (empty($writeRes['ok'])) {
                                     setFlashToast(
                                         'warning',
-                                        'Saved "' . $finalTitle . '" [' . $bookCode . '] to NAS storage, but embedded metadata could not be updated: ' . ($writeRes['message'] ?? 'Unknown write error.')
+                                        'Saved "' . $finalTitle . '" (' . $bookCode . '), but embedded metadata could not be updated: ' . ($writeRes['message'] ?? 'Unknown write error.')
                                     );
                                 } else {
-                                    $successMsg = 'Added "' . $finalTitle . '" [' . $bookCode . '] (' . $finalSubject . ') to NAS storage as ' . $targetFileName . '.';
+                                    $successMsg = 'Added "' . $finalTitle . '" (' . $bookCode . ') under ' . $finalSubject . '.';
                                 }
                             }
                         }
@@ -289,7 +289,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $existingEntry['book_code']
                     );
 
-                    $successMsg = 'Updated "' . $title . '" [' . $finalCode . '] directly in NAS file and synced cache.';
+                    $successMsg = 'Updated "' . $title . '" (' . $finalCode . ') under ' . $subject . '.';
                 }
             }
         }
@@ -301,9 +301,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $newStatus = ($_POST['new_status'] ?? 'active') === 'archived' ? 'archived' : 'active';
         if ($bookCode !== '') {
             if (toggleNasEbookStatus($bookCode, $newStatus)) {
-                $successMsg = 'E-book [' . strtoupper($bookCode) . '] moved to ' . ucfirst($newStatus) . ' on NAS.';
+                $successMsg = ($newStatus === 'archived' ? 'Archived' : 'Restored') . ' e-book (' . strtoupper($bookCode) . ').';
             } else {
-                $errorMsg = 'Could not update status for ' . strtoupper($bookCode) . ' on NAS storage.';
+                $errorMsg = 'Could not update status for e-book (' . strtoupper($bookCode) . ').';
             }
         }
     }
@@ -473,7 +473,7 @@ require_once __DIR__ . '/includes/header.php';
                             <th class="col-title">Title of Book/Reference &amp; Metadata</th>
                             <th class="col-code">Book Code</th>
                             <th class="col-subject">Subject</th>
-                            <th class="col-format">Format &amp; NAS Status</th>
+                            <th class="col-format">Format</th>
                             <th class="col-status">Status</th>
                             <th class="col-actions" style="text-align: right;">Actions</th>
                         </tr>

@@ -53,6 +53,8 @@ CREATE TABLE ebook_loans (
     expires_at  DATETIME NOT NULL,
     status      ENUM('active', 'expired') NOT NULL DEFAULT 'active',
     INDEX idx_loans_book_code (book_code),
+    INDEX idx_loans_status_expires (status, expires_at),
+    INDEX idx_loans_borrowed_at (borrowed_at),
     CONSTRAINT fk_loans_student
         FOREIGN KEY (student_id) REFERENCES students(student_id)
         ON UPDATE CASCADE

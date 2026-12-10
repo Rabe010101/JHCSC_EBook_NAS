@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Offline JMeter Execution &amp; Screenshot Guide — JHCSC Pagadian E-Books</title>
+  <style>
+    body { font-family: 'Segoe UI', Arial, sans-serif; background: #f8fafc; color: #0f172a; margin: 28px; line-height: 1.55; }
+    .box { background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 24px 28px; max-width: 920px; margin: 0 auto 22px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }
+    h1 { font-size: 22px; margin: 0 0 6px; color: #0f172a; }
+    h2 { font-size: 17px; margin: 0 0 12px; color: #1e3a8a; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; }
+    p.lead { margin: 0; color: #475569; font-size: 14px; }
+    ol, ul { margin: 8px 0 0 20px; padding: 0; }
+    li { margin-bottom: 8px; font-size: 14px; }
+    code { background: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-family: Consolas, monospace; font-size: 13px; }
+    pre { background: #0f172a; color: #f8fafc; padding: 14px; border-radius: 8px; font-size: 13px; overflow-x: auto; margin: 10px 0; }
+    .tag { display: inline-block; background: #dbeafe; color: #1e40af; font-weight: 700; font-size: 12px; padding: 2px 8px; border-radius: 999px; margin-right: 6px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13.5px; }
+    th, td { border: 1px solid #cbd5e1; padding: 9px 11px; text-align: left; vertical-align: top; }
+    th { background: #0f172a; color: #fff; }
+  </style>
+</head>
+<body>
+
+<div class="box">
+  <h1>JHCSC Pagadian E-Books — Offline JMeter &amp; Screenshot Checklist</h1>
+  <p class="lead">Keep this tab open while connected to your offline Mini PC NAS router! Folder: <code>C:\xampp\htdocs\JHCSC_EBook_NAS\tests\</code></p>
+</div>
+
+<div class="box">
+  <h2>Step-by-Step Offline Run Order</h2>
+  <ol>
+    <li><strong>Connect to your Mini PC Router:</strong> Make sure XAMPP <strong>Apache</strong> and <strong>MySQL</strong> are running, Cloudflare Tunnel is stopped, and your laptop + OORTO Mini PC NAS are connected to your portable router.</li>
+    <li><strong>Take JMeter Config Screenshot first:</strong> Double-click <code>1-Open-JMeter-GUI.bat</code>. Click <em>Student Virtual Users (4 Constant Threads)</em> on the left panel, take your Tool Configuration screenshot, then <strong>close JMeter GUI</strong> before running the batch tests.</li>
+    <li><strong>Run Part B Load Test (Levels 1 to 5):</strong> Double-click <code>3-Run-Load-Test-All-Levels.bat</code>.
+      <ul>
+        <li>At each level (1 to 5), the script seeds <code>nas_test</code> + Mini PC NAS <code>_load_test</code> and <strong>pauses</strong> so you can run the SQL query below in <code>http://127.0.0.1/phpmyadmin</code> and screenshot the exact DB row count!</li>
+        <li>Press any key after taking the screenshot to run the 3 JMeter runs (60s each) for that level.</li>
+        <li>After Level 5 finishes, <code>Load_Test_Graph_and_Summary.html</code> opens automatically in your browser.</li>
+      </ul>
+    </li>
+    <li><strong>Run Part C Stress Test (10 &rarr; Breaking Point &rarr; Recovery):</strong> Double-click <code>4-Run-Stress-Test.bat</code>.
+      <ul>
+        <li>Automatically steps <code>10 &rarr; 25 &rarr; 50 &rarr; 100 &rarr; 200 &rarr; 300+</code> concurrent users until Error Rate &gt; 10% or Avg Response &gt; 10,000 ms, waits 30s, and runs the 10-user Recovery Test!</li>
+        <li>Opens <code>Stress_Test_Graph_and_Summary.html</code> automatically when finished.</li>
+      </ul>
+    </li>
+    <li><strong>Restore Live System &amp; Reconnect to Internet:</strong> Double-click <code>5-Restore-Live-System.bat</code>, switch back to your internet Wi-Fi, and message Antigravity — all CSV/JSON numbers are saved in <code>tests\results\</code> so we can fill in your Word tables &amp; Discussion automatically!</li>
+  </ol>
+
+  <p style="margin:14px 0 4px;font-weight:700;font-size:13.5px;">SQL Query for phpMyAdmin (<code>http://127.0.0.1/phpmyadmin</code> &rarr; click <code>nas_test</code> &rarr; click <strong>SQL</strong> tab &rarr; paste &amp; click <strong>Go</strong>):</p>
+  <pre>SELECT
+    (SELECT COUNT(*) FROM students)          AS students,
+    (SELECT COUNT(*) FROM ebook_loans)       AS ebook_loans,
+    (SELECT COUNT(*) FROM reading_logs)      AS reading_logs,
+    (SELECT COUNT(*) FROM student_favorites) AS student_favorites,
+    (SELECT COUNT(*) FROM students)
+    + (SELECT COUNT(*) FROM ebook_loans)
+    + (SELECT COUNT(*) FROM reading_logs)
+    + (SELECT COUNT(*) FROM student_favorites) AS total_db_records;</pre>
+</div>
+
+<div class="box">
+  <h2>Exact Screenshots to Capture — Part B.5 (Load Test Proof of Testing)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:28%;">Worksheet Checkbox</th>
+        <th>What Exact Window / File to Screenshot</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Tool configuration</strong><br>(constant users, ramp-up, duration)</td>
+        <td>
+          <ul>
+            <li>Open <code>1-Open-JMeter-GUI.bat</code> &rarr; click <strong>Student Virtual Users (4 Constant Threads)</strong> showing Threads, Ramp-up (5s), and Duration (60s).</li>
+            <li>Click <strong>Think Time (1,000 ms)</strong> if you want a second config shot, then close JMeter GUI.</li>
+          </ul>
+        </td>
+      </tr>
+      <tr>
+        <td><strong>2. Proof of database size at each level</strong><br>(5 screenshots: Levels 1–5)</td>
+        <td>
+          <ul>
+            <li>At each pause in <code>3-Run-Load-Test-All-Levels.bat</code>, run the SQL query above in phpMyAdmin (<code>nas_test</code>) and screenshot the result table showing <strong>5,000</strong>, <strong>25,000</strong>, <strong>100,000</strong>, <strong>250,000</strong>, and <strong>455,723</strong> total records!</li>
+          </ul>
+        </td>
+      </tr>
+      <tr>
+        <td><strong>3. Summary / aggregate report for each data level</strong><br>(5 screenshots: Levels 1–5)</td>
+        <td>
+          <ul>
+            <li>Open each level's JMeter HTML Dashboard: <code>tests\results\load\level_1_run_1_html\index.html</code> (and <code>level_2</code> .. <code>level_5</code>) &rarr; screenshot the <strong>Statistics</strong> table showing Samples, Error %, Average, 95th pct, and Throughput!</li>
+            <li><em>(Optional alternative: open <code>1-Open-JMeter-GUI.bat</code> &rarr; click <strong>Aggregate Report</strong> &rarr; click <strong>Browse...</strong> and load <code>tests\results\load\level_5_run_1.jtl</code>.)</em></li>
+          </ul>
+        </td>
+      </tr>
+      <tr>
+        <td><strong>4. Graph of response time vs. number of records</strong></td>
+        <td>
+          <ul>
+            <li>Screenshot the top chart inside <code>tests\results\Load_Test_Graph_and_Summary.html</code> (auto-opens after Level 5 finishes!).</li>
+          </ul>
+        </td>
+      </tr>
+      <tr>
+        <td><strong>5. Error log</strong> (if any errors occurred)</td>
+        <td>
+          <ul>
+            <li>If Error Rate is <code>0.00%</code> across Levels 1–5, no error log is needed (the <code>0.00%</code> column in your Statistics report proves zero errors). If any occur, screenshot the <strong>Errors</strong> table at the bottom of that level's <code>index.html</code>.</li>
+          </ul>
+        </td>
+      </tr>
+      <tr>
+        <td><strong>6. Raw export (CSV / HTML report)</strong></td>
+        <td>
+          <ul>
+            <li>Already saved automatically as <code>.jtl</code> CSVs and <code>_html</code> folders inside <code>tests\results\load\</code> for your Appendix / Google Drive link!</li>
+          </ul>
+        </td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="box">
+  <h2>Exact Screenshots to Capture — Part C.4 (Stress Test Proof of Testing)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:28%;">Worksheet Checkbox</th>
+        <th>What Exact Window / File to Screenshot</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Tool configuration for each step</strong></td>
+        <td>
+          <ul>
+            <li>Open JMeter GUI &rarr; File &rarr; Open &rarr; <code>tests\jmeter\Pagadian_Stress_Test.jmx</code> &rarr; screenshot <strong>Student Concurrent Readers &amp; Borrowers</strong> (15s ramp-up, 75s scheduler) + screenshot the terminal header of <code>4-Run-Stress-Test.bat</code> showing each concurrency stage (<code>10, 25, 50, 100, 200...</code>).</li>
+          </ul>
+        </td>
+      </tr>
+      <tr>
+        <td><strong>2. Summary report and graph for each step</strong></td>
+        <td>
+          <ul>
+            <li>Open each stage's JMeter HTML report in <code>tests\results\stress\stage_XX_..._html\index.html</code> (screenshot the Statistics table), AND screenshot the overall concurrency graph in <code>tests\results\Stress_Test_Graph_and_Summary.html</code>!</li>
+          </ul>
+        </td>
+      </tr>
+      <tr>
+        <td><strong>3. Screenshot or log of the errors at the breaking point</strong></td>
+        <td>
+          <ul>
+            <li>Screenshot the dark <strong>Breaking Point Error Log</strong> panel at the bottom of <code>tests\results\Stress_Test_Graph_and_Summary.html</code> (or the <strong>Errors</strong> table inside the breaking stage's JMeter <code>index.html</code> report).</li>
+          </ul>
+        </td>
+      </tr>
+      <tr>
+        <td><strong>4. Summary report of the recovery run</strong></td>
+        <td>
+          <ul>
+            <li>Open the last stage folder <code>tests\results\stress\stage_XX_recovery_users_10_html\index.html</code> and screenshot its <strong>Statistics</strong> table showing response times back below 2,000 ms with 0.00% errors!</li>
+          </ul>
+        </td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+</body>
+</html>
